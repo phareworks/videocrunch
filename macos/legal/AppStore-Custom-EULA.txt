@@ -7,7 +7,7 @@ You and the Developer ([YOUR FULL NAME OR LEGAL ENTITY], referred to as "Develop
 
 2. Scope of License
 The license granted to you for the Licensed Application is a non-transferable license to use the Licensed Application on any Apple-branded macOS products that you own or control and as permitted by the Usage Rules set forth in the Apple Media Services Terms and Conditions, except that the Licensed Application may be accessed and used by other accounts associated with you via Family Sharing or volume purchasing. VideoCrunch is distributed free of charge, and its original application source code is available under the MIT License at:
-https://github.com/ralksta/videocrunch
+https://github.com/phareworks/videocrunch
 
 3. Open-Source Software & LGPL v2.1+ Terms (No Restriction on LGPL Rights)
 This software uses libraries from the FFmpeg project under the LGPLv2.1.
@@ -15,8 +15,8 @@ This software uses libraries from the FFmpeg project under the LGPLv2.1.
 VideoCrunch also incorporates third-party open-source components, including FFmpeg (LGPL v2.1+), SVT-AV1 (BSD-3-Clause Clear / AOM Patent License 1.0), dav1d (BSD-2-Clause), CPython (PSF License Version 2), OpenSSL (Apache License 2.0), Expat (MIT), libffi (MIT), mpdecimal (BSD-2-Clause), bzip2 (bzip2 License), liblzma (0BSD), and SQLite (Public Domain). Complete license texts, build configuration details, and notices are included inside the application under About VideoCrunch -> Open-Source Licenses.
 
 Developer claims no ownership over FFmpeg or any third-party open-source component listed above. To the extent required by the GNU Lesser General Public License version 2.1 (or later) ("LGPL v2.1+"), nothing in this Agreement prohibits or restricts you from modifying the LGPL-licensed libraries for your own use or performing reverse engineering solely to debug such modifications. Unmodified upstream source archives and build scripts are available at:
-- VideoCrunch repository & build scripts: https://github.com/ralksta/videocrunch
-- Mirrored source tarballs (GitHub Releases): https://github.com/ralksta/videocrunch/releases
+- VideoCrunch repository & build scripts: https://github.com/phareworks/videocrunch
+- Mirrored source tarballs (GitHub Releases): https://github.com/phareworks/videocrunch/releases
 - FFmpeg 8.1: https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz
 - SVT-AV1 v3.0.2: https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v3.0.2/SVT-AV1-v3.0.2.tar.bz2
 - dav1d 1.5.1: https://code.videolan.org/videolan/dav1d/-/archive/1.5.1/dav1d-1.5.1.tar.bz2
@@ -43,7 +43,7 @@ Any end-user questions, complaints, or claims with respect to the Licensed Appli
 Developer: [YOUR FULL NAME OR LEGAL ENTITY]
 Address:   [YOUR MAILING ADDRESS]
 Email:     [YOUR CONTACT EMAIL]
-Support / Issue Tracker: https://github.com/ralksta/videocrunch/issues
+Support / Issue Tracker: https://github.com/phareworks/videocrunch/issues
 
 10. Third-Party Terms of Agreement
 You must comply with applicable third-party terms of agreement when using the Licensed Application (for example, any open-source licenses or file system access permissions applicable on your system).

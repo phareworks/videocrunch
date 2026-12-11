@@ -31,7 +31,7 @@ for the test/lint toolchain.
 ## Install
 
 ```bash
-git clone https://github.com/ralksta/videocrunch.git
+git clone https://github.com/phareworks/videocrunch.git
 cd videocrunch
 python3 -m venv .venv
 # Optional, only needed to run the test suite / linter:

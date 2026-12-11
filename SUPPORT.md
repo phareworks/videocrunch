@@ -10,8 +10,8 @@ Need help with **VideoCrunch** for macOS? Check the quick answers below or open 
 
 - **Developer:** Ralf Ohlenbostel
 - **Support Email:** `videocrunch@ralfus.de`
-- **Issue Tracker & Support:** https://github.com/ralksta/videocrunch/issues
-- **Source Code & Documentation:** https://github.com/ralksta/videocrunch
+- **Issue Tracker & Support:** https://github.com/phareworks/videocrunch/issues
+- **Source Code & Documentation:** https://github.com/phareworks/videocrunch
 - **Privacy Policy:** [PRIVACY.md](PRIVACY.md)
 
 ### Reporting a Bug
@@ -49,8 +49,8 @@ Du brauchst Hilfe zu **VideoCrunch** für macOS oder hast einen Bug gefunden? Hi
 
 - **Entwickler:** Ralf Ohlenbostel
 - **Support per E-Mail:** `videocrunch@ralfus.de`
-- **Support & Fehlermeldungen:** https://github.com/ralksta/videocrunch/issues
-- **Quellcode & Dokumentation:** https://github.com/ralksta/videocrunch
+- **Support & Fehlermeldungen:** https://github.com/phareworks/videocrunch/issues
+- **Quellcode & Dokumentation:** https://github.com/phareworks/videocrunch
 - **Datenschutzerklärung:** [PRIVACY.md](PRIVACY.md#datenschutzerklärung-deutsch)
 
 ### Fehler melden — was hilft weiter?

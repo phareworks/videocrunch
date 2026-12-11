@@ -115,9 +115,9 @@ def parse_appstore_metadata(md_path: Path) -> dict[str, dict[str, str]]:
     if not review_match:
         raise ValueError(f"Missing Section 4 App Review Notes fenced block in {md_path}")
 
-    privacy_url = "https://github.com/ralksta/videocrunch/blob/main/PRIVACY.md"
-    support_url = "https://github.com/ralksta/videocrunch/blob/main/SUPPORT.md"
-    marketing_url = "https://github.com/ralksta/videocrunch"
+    privacy_url = "https://github.com/phareworks/videocrunch/blob/main/PRIVACY.md"
+    support_url = "https://github.com/phareworks/videocrunch/blob/main/SUPPORT.md"
+    marketing_url = "https://github.com/phareworks/videocrunch"
 
     de_data = {
         "name": pick(de_blocks, "Name"),

@@ -42,8 +42,8 @@ Responsible for this application and privacy inquiries:
 
 - **Developer:** Ralf Ohlenbostel
 - **Email:** `videocrunch@ralfus.de`
-- **GitHub Repository:** https://github.com/ralksta/videocrunch
-- **Issue Tracker:** https://github.com/ralksta/videocrunch/issues
+- **GitHub Repository:** https://github.com/phareworks/videocrunch
+- **Issue Tracker:** https://github.com/phareworks/videocrunch/issues
 
 ---
 
@@ -82,5 +82,5 @@ Verantwortlich für diese App und Fragen zum Datenschutz:
 
 - **Anbieter:** Ralf Ohlenbostel
 - **E-Mail:** `videocrunch@ralfus.de`
-- **Quellcode:** https://github.com/ralksta/videocrunch
-- **Issues / Support:** https://github.com/ralksta/videocrunch/issues
+- **Quellcode:** https://github.com/phareworks/videocrunch
+- **Issues / Support:** https://github.com/phareworks/videocrunch/issues

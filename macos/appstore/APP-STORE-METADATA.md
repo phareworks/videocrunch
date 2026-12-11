@@ -22,9 +22,9 @@ Dieses Dokument bündelt alle fertigen Felder für **App Store Connect** (Deutsc
 | **Secondary Category** | `Utilities` |
 | **Pricing** | Free / Kostenlos (keine In-App-Käufe, keine Abos, keine Wasserzeichen) |
 | **Age Rating** | `4+` (alle Inhaltsdeskriptoren: None) |
-| **Privacy Policy URL** | `https://github.com/ralksta/videocrunch/blob/main/PRIVACY.md` |
-| **Support URL** | `https://github.com/ralksta/videocrunch/blob/main/SUPPORT.md` |
-| **Marketing URL** (optional) | `https://github.com/ralksta/videocrunch` |
+| **Privacy Policy URL** | `https://github.com/phareworks/videocrunch/blob/main/PRIVACY.md` |
+| **Support URL** | `https://github.com/phareworks/videocrunch/blob/main/SUPPORT.md` |
+| **Marketing URL** (optional) | `https://github.com/phareworks/videocrunch` |
 | **App Privacy** | **Data Not Collected** (Daten werden nicht erfasst) |
 | **Export Compliance** | **No** (`ITSAppUsesNonExemptEncryption = false` in `Info.plist`) |
 | **EU Digital Services Act (DSA)** | **Non-Trader / Kein Händler** *(kostenloses Open-Source-/Hobbyprojekt ohne Einnahmen — dadurch erscheinen private Anschrift/Telefon nicht öffentlich auf der EU-Store-Seite)* |

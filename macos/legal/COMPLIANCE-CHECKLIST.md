@@ -12,12 +12,12 @@ Diese Checkliste fasst die kurzen manuellen Schritte vor dem Upload in App Store
 4. Warum: Apples Standard-EULA verbietet pauschal Reverse Engineering, während LGPL v2.1 §6 Reverse Engineering explizit *zum Debuggen eigener Änderungen an den LGPL-Bibliotheken (FFmpeg)* erlauben muss.
 
 ## 1b. Store-Texte, Datenschutz & Support-URLs
-- **Privacy Policy URL:** `https://github.com/ralksta/videocrunch/blob/main/PRIVACY.md` (Quelle: [PRIVACY.md](../../PRIVACY.md))
-- **Support URL:** `https://github.com/ralksta/videocrunch/blob/main/SUPPORT.md` (Quelle: [SUPPORT.md](../../SUPPORT.md))
+- **Privacy Policy URL:** `https://github.com/phareworks/videocrunch/blob/main/PRIVACY.md` (Quelle: [PRIVACY.md](../../PRIVACY.md))
+- **Support URL:** `https://github.com/phareworks/videocrunch/blob/main/SUPPORT.md` (Quelle: [SUPPORT.md](../../SUPPORT.md))
 - **Copy-Paste-Metadaten (DE/EN), Review Notes & Screenshots:** [APP-STORE-METADATA.md](../appstore/APP-STORE-METADATA.md)
 
 ## 2. Unveränderte Upstream-Source-Tarballs beim GitHub-Release spiegeln
-Lade beim Erstellen des passenden GitHub-Releases unter `https://github.com/ralksta/videocrunch/releases` die drei exakten, unveränderten Upstream-Quellarchive direkt als Release-Assets hoch (damit das Source-Angebot in `NOTICES.txt` auch langfristig ohne 404 abrufbar bleibt):
+Lade beim Erstellen des passenden GitHub-Releases unter `https://github.com/phareworks/videocrunch/releases` die drei exakten, unveränderten Upstream-Quellarchive direkt als Release-Assets hoch (damit das Source-Angebot in `NOTICES.txt` auch langfristig ohne 404 abrufbar bleibt):
 - `ffmpeg-8.1.tar.xz` (`https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz`)
 - `SVT-AV1-v3.0.2.tar.bz2` (`https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v3.0.2/SVT-AV1-v3.0.2.tar.bz2`)
 - `dav1d-1.5.1.tar.bz2` (`https://code.videolan.org/videolan/dav1d/-/archive/1.5.1/dav1d-1.5.1.tar.bz2`)
