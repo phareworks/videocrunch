@@ -23,6 +23,7 @@ final class SandboxAccessManager {
         guard let defaults else { return }
         if let list = defaults.array(forKey: Self.folderBookmarksKey) as? [Data] {
             var refreshed: [Data] = []
+            var didChange = false
             for data in list {
                 var stale = false
                 if let url = try? URL(
@@ -34,12 +35,15 @@ final class SandboxAccessManager {
                     beginAccessing(url)
                     if stale, let fresh = makeSecurityBookmark(for: url) {
                         refreshed.append(fresh)
+                        didChange = true
                     } else {
                         refreshed.append(data)
                     }
+                } else {
+                    didChange = true
                 }
             }
-            if refreshed.count != list.count {
+            if didChange {
                 defaults.set(refreshed, forKey: Self.folderBookmarksKey)
             }
         }
@@ -95,17 +99,56 @@ final class SandboxAccessManager {
     }
 
     func setCustomOutputFolder(_ url: URL?) {
+        let previous = customOutputFolderURL?.standardizedFileURL
         guard let url else {
             customOutputFolderURL = nil
             defaults?.removeObject(forKey: Self.customOutputBookmarkKey)
+            if let previous {
+                stopAccessingIfNotBookmarkedFolder(previous)
+            }
             return
         }
         let dir = normalizedDirectory(url)
+        if let previous, previous != dir {
+            stopAccessingIfNotBookmarkedFolder(previous)
+        }
         beginAccessing(dir)
         customOutputFolderURL = dir
         if let defaults, let bookmark = makeSecurityBookmark(for: dir) {
             defaults.set(bookmark, forKey: Self.customOutputBookmarkKey)
         }
+    }
+
+    private func isBookmarkedFolder(_ url: URL) -> Bool {
+        let target = url.standardizedFileURL
+        guard let list = defaults?.array(forKey: Self.folderBookmarksKey) as? [Data] else {
+            return false
+        }
+        for data in list {
+            var stale = false
+            if let resolved = try? URL(
+                resolvingBookmarkData: data,
+                options: .withSecurityScope,
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ), resolved.standardizedFileURL == target {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func stopAccessingIfNotBookmarkedFolder(_ url: URL) {
+        let key = url.standardizedFileURL.path
+        guard !isBookmarkedFolder(url),
+              let active = activeSecurityScopedURLs.removeValue(forKey: key) else {
+            return
+        }
+        active.stopAccessingSecurityScopedResource()
+    }
+
+    func hasActiveAccess(to url: URL) -> Bool {
+        activeSecurityScopedURLs[url.standardizedFileURL.path] != nil
     }
 
     func clearGrantedFolders() {
@@ -162,24 +205,68 @@ final class SandboxAccessManager {
         return true
     }
 
+    enum ReplaceError: LocalizedError, Equatable {
+        case encodedUnreadable
+        case targetAlreadyExists
+        case filesystemError(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .encodedUnreadable:
+                return L("sandbox.replace.missing_encoded")
+            case .targetAlreadyExists:
+                return L("sandbox.replace.target_exists")
+            case .filesystemError(let message):
+                return L("sandbox.replace.failed_fmt", message)
+            }
+        }
+    }
+
     nonisolated static func replaceOriginalWithTrash(original: URL, encoded: URL) -> URL? {
+        switch replaceOriginalWithTrashResult(original: original, encoded: encoded) {
+        case .success(let url): return url
+        case .failure: return nil
+        }
+    }
+
+    nonisolated static func replaceOriginalWithTrashResult(original: URL, encoded: URL) -> Result<URL, ReplaceError> {
         let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: encoded.path, isDirectory: &isDir),
+              !isDir.boolValue,
+              fm.isReadableFile(atPath: encoded.path),
+              let attrs = try? fm.attributesOfItem(atPath: encoded.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 0 else {
+            return .failure(.encodedUnreadable)
+        }
         let target = original.deletingPathExtension().appendingPathExtension("mp4")
         if target.standardizedFileURL != original.standardizedFileURL,
            fm.fileExists(atPath: target.path) {
-            return nil
+            return .failure(.targetAlreadyExists)
         }
+        var trashedURL: NSURL?
         do {
-            try fm.trashItem(at: original, resultingItemURL: nil)
+            try fm.trashItem(at: original, resultingItemURL: &trashedURL)
             if encoded.standardizedFileURL != target.standardizedFileURL {
                 if fm.fileExists(atPath: target.path) {
-                    try fm.removeItem(at: target)
+                    if let restored = trashedURL as URL? {
+                        try? fm.moveItem(at: restored, to: original)
+                    }
+                    return .failure(.targetAlreadyExists)
                 }
-                try fm.moveItem(at: encoded, to: target)
+                do {
+                    try fm.moveItem(at: encoded, to: target)
+                } catch {
+                    if let restored = trashedURL as URL? {
+                        try? fm.moveItem(at: restored, to: original)
+                    }
+                    return .failure(.filesystemError(error.localizedDescription))
+                }
             }
-            return target
+            return .success(target)
         } catch {
-            return nil
+            return .failure(.filesystemError(error.localizedDescription))
         }
     }
 

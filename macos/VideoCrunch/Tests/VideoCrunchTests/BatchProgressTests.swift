@@ -282,4 +282,138 @@ final class BatchProgressTests: XCTestCase {
         XCTAssertNil(progress.workers[1]?.lastPassSpeed)
         XCTAssertNil(progress.workers[1]?.lastPassBitrate)
     }
+
+    func testPresearchSinglePassProgressAndFinalizeAreRealisticAndMonotonic() {
+        var progress = apply([
+            start,
+            #"{"event": "progress", "worker": 1, "phase": "encode", "pass": 1, "q": 55, "percent": 99, "expected_passes": 1, "speed": "2.6x", "bitrate": "6.2M"}"#,
+        ])
+        let pass1 = progress.workers[1]
+        XCTAssertEqual(pass1?.expectedPasses, 1)
+        // 99% of an expected single pass is ~79%, not 26%.
+        XCTAssertEqual(pass1?.fileFraction ?? 0, 0.792, accuracy: 0.01)
+
+        if let check = BatchEvent.decode(#"{"event": "progress", "worker": 1, "phase": "check", "pass": 1, "q": 55, "percent": 50, "expected_passes": 1}"#) {
+            progress.apply(check)
+        }
+        let duringCheck = progress.workers[1]?.fileFraction ?? 0
+        XCTAssertGreaterThan(duringCheck, pass1?.fileFraction ?? 0)
+
+        if let finalizeStart = BatchEvent.decode(#"{"event": "progress", "worker": 1, "phase": "finalize", "pass": 1, "q": 55, "percent": 0, "detail_code": "verifying_integrity"}"#) {
+            progress.apply(finalizeStart)
+        }
+        let atFinalizeStart = progress.workers[1]?.fileFraction ?? 0
+        XCTAssertEqual(atFinalizeStart, 0.88, accuracy: 0.001)
+
+        if let finalizeMid = BatchEvent.decode(#"{"event": "progress", "worker": 1, "phase": "finalize", "pass": 1, "q": 55, "percent": 50, "detail_code": "verifying_integrity"}"#) {
+            progress.apply(finalizeMid)
+        }
+        XCTAssertEqual(progress.workers[1]?.fileFraction ?? 0, 0.935, accuracy: 0.001)
+        XCTAssertNil(progress.workers[1]?.speed)
+
+        // Fallback pass 2 stays strictly above pass 1 + check (>= 0.88).
+        let fallbackPass2 = WorkerStatus(id: 1, file: "a.mov", status: "running", progress: 0, q: 65,
+                                         phase: "encode", pass: 2, expectedPasses: 1).fileFraction
+        XCTAssertGreaterThanOrEqual(fallbackPass2, 0.88)
+    }
+
+    @MainActor
+    func testRemainingSecondsCountsDownDuringStalls() {
+        let vm = WizardViewModel()
+        vm.totalToEncode = 1
+        vm.isEncoding = true
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        vm.encodeStartedAt = t0
+
+        // Progress starts advancing at t0 + 10s, reaching ~40% at t0 + 50s.
+        vm.parseBatchOutput([
+            start,
+            #"{"event": "progress", "worker": 1, "phase": "encode", "pass": 1, "q": 55, "percent": 5, "expected_passes": 1}"#,
+        ], at: t0.addingTimeInterval(10))
+        vm.parseBatchOutput([
+            #"{"event": "progress", "worker": 1, "phase": "encode", "pass": 1, "q": 55, "percent": 50, "expected_passes": 1}"#,
+        ], at: t0.addingTimeInterval(50))
+
+        let etaAt50 = vm.remainingSeconds(at: t0.addingTimeInterval(50))
+        let etaStalledAt65 = vm.remainingSeconds(at: t0.addingTimeInterval(65))
+        XCTAssertNotNil(etaAt50)
+        XCTAssertNotNil(etaStalledAt65)
+        if let etaAt50, let etaStalledAt65 {
+            XCTAssertLessThan(etaStalledAt65, etaAt50, "ETA must count down during a stall, never climb up")
+            XCTAssertEqual(etaAt50 - etaStalledAt65, 15, accuracy: 0.1)
+        }
+    }
+
+    func testMonotonicClampingAndPassResultNilToConcreteQ() {
+        var progress = apply([
+            start,
+            #"{"v": 1, "event": "progress", "worker": 1, "phase": "encode", "pass": 1, "q": 65, "percent": 90, "expected_passes": 1}"#,
+            #"{"v": 1, "event": "progress", "worker": 1, "phase": "check", "pass": 1, "q": 65, "percent": 50, "expected_passes": 1}"#,
+            #"{"v": 1, "event": "progress", "worker": 1, "phase": "encode", "pass": 1, "q": 65, "percent": 10, "expected_passes": 1}"#,
+        ])
+        let clamped = progress.workers[1]?.fileFraction ?? 0
+        XCTAssertGreaterThanOrEqual(clamped, 0.83, "fileFraction must never jump backward")
+
+        // pass_result with nil q followed by concrete q for the same pass updates in place.
+        if let first = BatchEvent.decode(#"{"v": 1, "event": "pass_result", "worker": 1, "pass": 1, "verdict": "evaluated"}"#) {
+            progress.apply(first)
+        }
+        if let second = BatchEvent.decode(#"{"v": 1, "event": "pass_result", "worker": 1, "pass": 1, "q": 58, "ssim": 0.984, "verdict": "early_exit"}"#) {
+            progress.apply(second)
+        }
+        let history = progress.workers[1]?.passHistory ?? []
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history[0].q, 58)
+        XCTAssertEqual(history[0].verdict, "early_exit")
+    }
+
+    func testNewDetailCodesDecodeIntAndStringArgsAndVersionField() {
+        defer { L10n.languageOverride = nil }
+        L10n.languageOverride = "en"
+
+        let fitLine = #"{"v": 1, "event": "progress", "worker": 1, "phase": "encode", "pass": 1, "percent": 10, "detail_code": "fit_attempt", "detail_args": {"attempt": 2, "max_tries": 5, "kbps": 1400, "height": 720}}"#
+        let concatCopyLine = #"{"v": 1, "event": "progress", "worker": 1, "phase": "encode", "pass": 1, "percent": 0, "detail_code": "concat_copy", "detail_args": {"count": 3}}"#
+        let concatReencodeLine = #"{"v": 1, "event": "progress", "worker": 1, "phase": "encode", "pass": 1, "percent": 0, "detail_code": "concat_reencode", "detail_args": {"count": "4"}}"#
+
+        let fitEvent = BatchEvent.decode(fitLine)
+        XCTAssertEqual(fitEvent?.v, 1)
+        let fitProgress = apply([start, fitLine])
+        XCTAssertEqual(fitProgress.workers[1]?.detail, "Size-limit attempt 2/5 · 1400 kbps · 720p")
+
+        let copyProgress = apply([start, concatCopyLine])
+        XCTAssertEqual(copyProgress.workers[1]?.detail, "Merging 3 clips losslessly (Stream Copy)…")
+
+        let reencodeProgress = apply([start, concatReencodeLine])
+        XCTAssertEqual(reencodeProgress.workers[1]?.detail, "Merging 4 clips (re-encoding)…")
+    }
+
+    func testCompletedFilesCappedAtOneHundredWithUniqueIDs() {
+        var progress = BatchProgress()
+        for i in 1...130 {
+            if let ev = BatchEvent.decode(#"{"v": 1, "event": "file_done", "worker": 1, "file": "/v/clip\#(i).mov", "status": "success", "saved_bytes": 1000}"#) {
+                progress.apply(ev)
+            }
+        }
+        XCTAssertEqual(progress.completed, 130)
+        XCTAssertEqual(progress.completedFiles.count, BatchProgress.maxCompletedFiles)
+        XCTAssertEqual(Set(progress.completedFiles.map(\.id)).count, BatchProgress.maxCompletedFiles)
+        XCTAssertEqual(progress.completedFiles.first?.file, "clip31.mov")
+        XCTAssertEqual(progress.completedFiles.last?.file, "clip130.mov")
+    }
+
+    func testBatchItemResultIDIsStableAndGoldenFileDoneContractDecodes() throws {
+        let anon = BatchItemResult(filename: nil, path: nil, status: "failed",
+                                   quality: nil, ssim: nil, saved_pct: nil, saved_bytes: nil,
+                                   duration: nil, reason: "boom", dropped: nil,
+                                   dolby_vision: nil, output_path: nil)
+        XCTAssertEqual(anon.id, anon.id, "BatchItemResult.id must be stored and stable across reads")
+
+        let golden = #"{"v": 1, "event": "file_done", "worker": 1, "file": "/v/a.mov", "output_path": "/v/a_opt.mp4", "status": "success", "quality": 62, "ssim": 0.986, "saved_pct": 48.2, "saved_bytes": 123456, "duration": 9.4, "dropped": ["subtitle:0"], "dolby_vision": {"profile": "8.1", "kept_as": "HDR10"}}"#
+        let ev = try XCTUnwrap(BatchEvent.decode(golden))
+        XCTAssertEqual(ev.v, 1)
+        XCTAssertEqual(ev.output_path, "/v/a_opt.mp4")
+        XCTAssertEqual(ev.dropped, ["subtitle:0"])
+        XCTAssertEqual(ev.dolby_vision, DolbyVision(profile: "8.1", kept_as: "HDR10"))
+        XCTAssertEqual(ev.duration ?? 0, 9.4, accuracy: 0.001)
+    }
 }

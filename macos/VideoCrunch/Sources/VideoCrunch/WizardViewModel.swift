@@ -20,7 +20,7 @@ class WizardViewModel: ObservableObject {
     /// Shown in the selection list, e.g. when adding files failed.
     @Published var notice: String?
     /// Opened while a scan runs; added when it is done.
-    private var scanBacklog: [URL] = []
+    var scanBacklog: [URL] = []
     @Published var currentStep: WizardStep = .scanning
     @Published var errorMessage: String?
 
@@ -29,7 +29,7 @@ class WizardViewModel: ObservableObject {
     @Published var selectedIds: Set<String> = []
     @Published var scanSummary: ScanSummary?
     @Published var isScanning: Bool = false
-    @Published var scanProgressText: String = "Lese Ordner und Metadaten..."
+    @Published var scanProgressText: String = L("scan.progress.reading")
 
     // Step 2 & 3: Options
     @Published var targetCodec: String = "hevc"
@@ -64,12 +64,21 @@ class WizardViewModel: ObservableObject {
     var effectiveMinSSIM: Double? {
         minSSIMOverride ?? qualityBalance.minSSIM
     }
-    /// Trim for a single selected video, in seconds of the source.
+    /// Trim and visual crop for a single selected video.
     @Published var trimStart: Double = 0
     @Published var trimEnd: Double = 0
-    private var trimId: String?
+    @Published var cropRect: CropRect = .full
+    @Published var cropAspect: CropAspect = .free
+    @Published var isCropping: Bool = false
+    var trimId: String?
     /// Video re-encode or GIF; the GIF needs the single video the trim is for.
-    @Published var outputMode: OutputMode = .video
+    @Published var outputMode: OutputMode = .video {
+        didSet {
+            if outputMode == .trimOnly {
+                isCropping = false
+            }
+        }
+    }
     @Published var customPresets: [EncodePreset] = []
     @Published var mergeOrder: [String] = []
     @Published var lastRunWasMerge: Bool = false
@@ -86,23 +95,44 @@ class WizardViewModel: ObservableObject {
     @Published var isEstimatingGif = false
     /// The finished GIF (or why there is none), for the last step.
     @Published var gifResult: GifResult?
-    private var estimateWork: DispatchWorkItem?
-    private var estimateGeneration = 0
-    /// Where the last run's output starts in its source, for the comparison.
-    private(set) var lastRunTrim: (path: String, start: Double)?
+    var estimateWork: DispatchWorkItem?
+    var estimateGeneration = 0
+    /// Where the last run's output starts in its source (and optional crop), for the comparison.
+    var lastRunTrim: (path: String, start: Double)?
+    var lastRunCrop: (path: String, crop: String)?
 
-    // Step 4: Encoding
-    @Published var workers: [Int: WorkerStatus] = [:]
-    @Published var completedFiles: [CompletedWorkerItem] = []
-    @Published var liveSavedBytes: Int64 = 0
-    private var batchProgress = BatchProgress()
-    @Published var completedCount: Int = 0
-    @Published var failedCount: Int = 0
+    // Step 4: Encoding — consolidated into one `@Published` snapshot so each
+    // `parseBatchOutput` batch fires at most one `objectWillChange` notification.
+    @Published var batchProgress = BatchProgress()
+
+    var workers: [Int: WorkerStatus] {
+        get { batchProgress.workers }
+        set { batchProgress.workers = newValue }
+    }
+    var completedFiles: [CompletedWorkerItem] {
+        get { batchProgress.completedFiles }
+        set { batchProgress.completedFiles = newValue }
+    }
+    var liveSavedBytes: Int64 {
+        get { batchProgress.liveSavedBytes }
+        set { batchProgress.liveSavedBytes = newValue }
+    }
+    var completedCount: Int {
+        get { batchProgress.completed }
+        set { batchProgress.completed = newValue }
+    }
+    var failedCount: Int {
+        get { batchProgress.failed }
+        set { batchProgress.failed = newValue }
+    }
+
     @Published var totalToEncode: Int = 0
     @Published var logs: [String] = []
     @Published var isEncoding: Bool = false
     @Published var wasCancelled: Bool = false
     @Published var encodeStartedAt: Date? = nil
+    var activeProgressStartedAt: Date? = nil
+    var lastProgressSample: (date: Date, fraction: Double, remaining: Double)? = nil
 
     // Step 2: Candidate selection focus
     @Published var focusedCandidateId: String? = nil
@@ -112,6 +142,11 @@ class WizardViewModel: ObservableObject {
     @Published var actualSavedBytes: Int64 = 0
     @Published var retryEligibleCandidates: [Candidate] = []
     @Published var suggestedFloor: Double? = nil
+
+    // Preview
+    /// The file a preview is being made for, while it runs.
+    @Published var previewingId: String?
+    @Published var previewError: String?
 
     // Preferences
     @Published var appLanguage: String = "" {
@@ -138,7 +173,7 @@ class WizardViewModel: ObservableObject {
     @Published var customOutputFolder: URL? = nil
     @Published var grantedFolderCount: Int = 0
     private var isApplyingPersistedPrefs = false
-    private var pendingSandboxedReplace = false
+    var pendingSandboxedReplace = false
 
     // Media Inspector
     struct InspectedTarget: Identifiable {
@@ -149,10 +184,20 @@ class WizardViewModel: ObservableObject {
     @Published var inspection: MediaInspection? = nil
     @Published var isInspecting: Bool = false
     @Published var inspectionError: String? = nil
-    private var inspectGeneration = 0
+    var inspectGeneration = 0
+    var scanGeneration = 0
 
-    private var currentProcess: Process?
-    private let defaults: UserDefaults?
+    var activeRunID: UUID?
+    var activeRunToken: RunCancelToken?
+    var currentProcess: Process?
+    var scanProcess: Process?
+    var gifEstimateProcess: Process?
+    var previewProcess: Process?
+    var inspectProcess: Process?
+    var previewTempDirs: Set<URL> = []
+    var activeFileListURLs: Set<URL> = []
+    var activeKillWork: DispatchWorkItem?
+    let defaults: UserDefaults?
     let sandboxAccess: SandboxAccessManager
     private static let customPresetsKey = "videocrunch.customPresets"
     private static let lastSettingsKey = "videocrunch.lastSettings"
@@ -240,16 +285,67 @@ class WizardViewModel: ObservableObject {
         }
     }
 
-    /// Back to the empty start screen after a finished run.
-    func startOver() {
-        targetURLs = []
+    /// Resets all per-run, selection, edit, trim, crop, merge, GIF, and helper
+    /// state before starting fresh or scanning a new target set.
+    func resetRunState() {
+        terminateHelperProcesses()
+        cleanupPreviewTempDirs()
+        cleanupActiveFileLists()
+        scanBacklog = []
+        scanSummary = nil
         candidates = []
         selectedIds = []
+        focusedCandidateId = nil
         batchResults = []
         gifResult = nil
         errorMessage = nil
         notice = nil
+        previewingId = nil
+        previewError = nil
+
+        trimId = nil
+        trimStart = 0
+        trimEnd = 0
+        cropRect = .full
+        cropAspect = .free
+        isCropping = false
+        lastRunTrim = nil
+        lastRunCrop = nil
+
+        outputMode = .video
+        mergeOrder = []
+        lastRunWasMerge = false
+        lastRunWasTrimOnly = false
+        lastRunMergeClipCount = 0
+        lastRunSizeLimitMB = 0
+
+        gifWidth = 480
+        gifFPS = 15
+        gifQuality = 90
+        gifSpeed = 1
+        gifEstimate = nil
+        isEstimatingGif = false
+
+        batchProgress = BatchProgress()
+        totalToEncode = 0
+        actualSavedBytes = 0
+        retryEligibleCandidates = []
+        suggestedFloor = nil
+        logs = []
+        wasCancelled = false
+        encodeStartedAt = nil
+        activeProgressStartedAt = nil
+        lastProgressSample = nil
+        pendingSandboxedReplace = false
+        scanProgressText = L("scan.progress.reading")
+
         restoreDefaultOrRememberedSettings()
+    }
+
+    /// Back to the empty start screen after a finished run.
+    func startOver() {
+        targetURLs = []
+        resetRunState()
         currentStep = .scanning
     }
 
@@ -262,139 +358,12 @@ class WizardViewModel: ObservableObject {
 
     func startScan(for urls: [URL]) {
         self.targetURLs = urls
-        self.errorMessage = nil
-        self.notice = nil
+        resetRunState()
         self.currentStep = .scanning
-        self.candidates = []
-        self.selectedIds = []
-        restoreDefaultOrRememberedSettings()
         runScan(urls, adding: false)
     }
 
-    /// Runs scan.py over `urls`. `adding` keeps the current selection and
-    /// appends what is new instead of replacing the list.
-    private func runScan(_ urls: [URL], adding: Bool) {
-        self.isScanning = true
-        if let scanner {
-            scanner(urls, adding)
-            return
-        }
-        let python = self.resolvePythonPath()
-        let scanScript = self.scriptDir.appendingPathComponent("scan.py").path
-        let codec = self.targetCodec
-        if !adding {
-            self.scannedCodec = codec
-        }
-
-        // Run scan.py --json on background thread
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = [scanScript] + urls.map(\.path) + ["--json", "--codec", codec]
-            proc.environment = WizardViewModel.toolEnvironment()
-
-            let pipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = errPipe
-
-            do {
-                try proc.run()
-                // Drain stderr alongside stdout: on a big folder the progress
-                // counter fills its 64 KB pipe and scan.py would block forever.
-                let errBuffer = LineBuffer()
-                let errReader = DispatchGroup()
-                errReader.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    errBuffer.store(errPipe.fileHandleForReading.readDataToEndOfFile())
-                    errReader.leave()
-                }
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                errReader.wait()
-
-                if proc.terminationStatus != 0 {
-                    let errData = errBuffer.stored
-                    let errStr = WizardViewModel.lastMessage(errData) ?? L("vm.scan_failed")
-                    DispatchQueue.main.async {
-                        self.scanFailed(errStr, adding: adding)
-                    }
-                    return
-                }
-
-                if let response = try? JSONDecoder().decode(ScanResponse.self, from: data) {
-                    DispatchQueue.main.async {
-                        self.scanFinished(response, adding: adding)
-                    }
-                } else {
-                    DispatchQueue.main.async {
-                        self.scanFailed(L("vm.scan_unreadable"), adding: adding)
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.scanFailed(L("vm.scan_start_error_fmt", error.localizedDescription),
-                                    adding: adding)
-                }
-            }
-        }
-    }
-
-    func scanFinished(_ response: ScanResponse, adding: Bool) {
-        isScanning = false
-        if adding {
-            let known = Set(candidates.map(\.id))
-            let added = response.results.filter { !known.contains($0.id) }
-            candidates += added
-            selectedIds.formUnion(added.filter(\.isRecommended).map(\.id))
-            notice = added.isEmpty ? L("vm.nothing_new") : nil
-        } else {
-            candidates = response.results
-            scanSummary = response.summary
-            focusedCandidateId = nil
-            // A single video opened on its own is meant to be worked on, even
-            // where the recommendation would leave it unticked.
-            selectedIds = response.results.count == 1
-                ? Set(response.results.map(\.id))
-                : Set(response.results.filter(\.isRecommended).map(\.id))
-            currentStep = .candidateSelection
-        }
-        let backlog = scanBacklog
-        scanBacklog = []
-        if !backlog.isEmpty {
-            open(backlog)
-        }
-    }
-
-    func scanFailed(_ message: String, adding: Bool) {
-        isScanning = false
-        if adding {
-            notice = message
-        } else {
-            errorMessage = message
-        }
-        scanBacklog = []
-    }
-
-    /// Whole-batch progress: finished files plus the running files' share.
-    var overallFraction: Double {
-        let total = max(totalToEncode, 1)
-        let finished = completedCount + failedCount
-        let running = workers.values
-            .filter { $0.status == "running" }
-            .reduce(0.0) { $0 + $1.fileFraction }
-        return min(1, (Double(finished) + running) / Double(total))
-    }
-
-    /// Time left, extrapolated from the time spent so far. Nil until there
-    /// is enough progress for the number to mean something.
-    func remainingSeconds(at now: Date) -> Double? {
-        guard let start = encodeStartedAt, isEncoding else { return nil }
-        let elapsed = now.timeIntervalSince(start)
-        let fraction = overallFraction
-        guard elapsed > 10, fraction > 0.05 else { return nil }
-        return elapsed * (1 - fraction) / fraction
-    }
+    // MARK: - Selection & Estimates
 
     /// Expected wall time for the selection, from past runs; nil when any
     /// selected file's class has no history (a partial number misleads).
@@ -416,8 +385,6 @@ class WizardViewModel: ObservableObject {
         selectedCandidates.reduce(0.0) { $0 + $1.size_mb }
     }
 
-    /// Follows the 1080p switch: with it on, downscalable files count with
-    /// their downscaled estimate.
     /// The one selected video, when the selection allows trimming.
     var trimTarget: Candidate? {
         let selection = selectedCandidates
@@ -442,15 +409,46 @@ class WizardViewModel: ObservableObject {
         outputMode == .trimOnly && trimTarget != nil
     }
 
+    var canCropCurrentTarget: Bool {
+        guard let c = trimTarget, !isTrimOnly else { return false }
+        return c.width >= 2 && c.height >= 2
+    }
+
+    var activePixelCrop: CropRect.PixelCrop? {
+        guard canCropCurrentTarget, let c = trimTarget, c.id == trimId else { return nil }
+        return cropRect.pixelCrop(videoWidth: c.width, videoHeight: c.height)
+    }
+
+    var activeCropArgument: String? {
+        activePixelCrop?.ffmpegValue
+    }
+
+    var isCropped: Bool {
+        activeCropArgument != nil
+    }
+
+    private func cropAreaFraction(_ c: Candidate) -> Double {
+        guard isCropped, c.id == trimTarget?.id else { return 1 }
+        return cropRect.areaFraction
+    }
+
     /// Largest short-side resolution (in pixels) among the selected videos.
     var maxSelectedShortSide: Int {
-        selectedCandidates.map(\.shortSide).max() ?? 0
+        if selectedCandidates.count == 1, let pc = activePixelCrop {
+            return min(pc.width, pc.height)
+        }
+        return selectedCandidates.map(\.shortSide).max() ?? 0
     }
 
     /// Menu label for keeping the original resolution (`scaleHeight == 0`).
     var originalResolutionLabel: String {
-        if selectedCandidates.count == 1, let dims = selectedCandidates[0].dimensionsString {
-            return L("options.resolution.original_dims_fmt", dims)
+        if selectedCandidates.count == 1 {
+            if let pc = activePixelCrop {
+                return L("options.resolution.original_dims_fmt", pc.dimensionsLabel)
+            }
+            if let dims = selectedCandidates[0].dimensionsString {
+                return L("options.resolution.original_dims_fmt", dims)
+            }
         }
         return L("options.resolution.keep_original")
     }
@@ -528,18 +526,18 @@ class WizardViewModel: ObservableObject {
         estimatedAfterMB(c, halving: nil)
     }
 
-    /// Expected size of one file's result, with downscale, frame rate and trim.
+    /// Expected size of one file's result, with downscale, frame rate, crop and trim.
     private func estimatedAfterMB(_ c: Candidate, halving: Bool? = nil) -> Double {
         if isTrimOnly {
             return c.size_mb * keptFraction(c)
         }
         if sizeLimitMB > 0 {
             // What fits, or the file as it is when it already does.
-            return min(c.size_mb * keptFraction(c), Double(sizeLimitMB))
+            return min(c.size_mb * keptFraction(c) * cropAreaFraction(c), Double(sizeLimitMB))
         }
         let pct = min(90, max(0, baseSavedPct(c) * qualityBalance.savingsFactor))
         let rate = (halving ?? halveFrameRate) ? (c.half_fps_size_factor ?? 1) : 1
-        return c.size_mb * keptFraction(c) * (1 - pct / 100) * rate
+        return c.size_mb * keptFraction(c) * cropAreaFraction(c) * (1 - pct / 100) * rate
     }
 
     /// Some of the selection is 48–60 fps.
@@ -578,8 +576,6 @@ class WizardViewModel: ObservableObject {
         batchResults.filter { $0.status == "skipped" }.count
     }
 
-    // scan.py decides what is above 1080p (by the short side, so a vertical
-    // 1080x1920 video is not); it reports a 1080p estimate only for those.
     var hasTallCandidates: Bool {
         selectedCandidates.contains { $0.canDownscale }
     }
@@ -628,14 +624,18 @@ class WizardViewModel: ObservableObject {
         }
     }
 
-    // Step navigation
+    // MARK: - Step Navigation
+
     func proceedToOptions() {
         if selectedIds.isEmpty { return }
-        // A different single video starts untrimmed.
+        // A different single video starts untrimmed and uncropped.
         if let c = trimTarget, c.id != trimId {
             trimId = c.id
             trimStart = 0
             trimEnd = c.duration_sec ?? 0
+            cropRect = .full
+            cropAspect = .free
+            isCropping = false
         }
         let selectedSet = Set(selectedCandidates.map(\.id))
         mergeOrder = mergeOrder.filter { selectedSet.contains($0) }
@@ -647,6 +647,26 @@ class WizardViewModel: ObservableObject {
             outputMode = .video
         }
         currentStep = .options
+    }
+
+    var canGoBack: Bool {
+        switch currentStep {
+        case .options, .candidateSelection: return true
+        case .scanning: return errorMessage != nil
+        default: return false
+        }
+    }
+
+    func goBack() {
+        switch currentStep {
+        case .options: backToCandidates()
+        case .candidateSelection, .scanning: startOver()
+        default: break
+        }
+    }
+
+    func backToCandidates() {
+        currentStep = .candidateSelection
     }
 
     // MARK: - Presets & Persisted Settings
@@ -759,22 +779,6 @@ class WizardViewModel: ObservableObject {
         refreshLifetimeStats()
     }
 
-    var canGoBack: Bool {
-        switch currentStep {
-        case .options, .candidateSelection: return true
-        case .scanning: return errorMessage != nil
-        default: return false
-        }
-    }
-
-    func goBack() {
-        switch currentStep {
-        case .options: backToCandidates()
-        case .candidateSelection, .scanning: startOver()
-        default: break
-        }
-    }
-
     var primaryInspectableURL: URL? {
         switch currentStep {
         case .candidateSelection:
@@ -844,8 +848,14 @@ class WizardViewModel: ObservableObject {
             cropBars = last.cropBars
             moveToTrash = last.moveToTrash
         } else {
-            scaleHeight = 0
+            targetCodec = "hevc"
             qualityBalance = .balanced
+            sizeLimitMB = 0
+            scaleHeight = 0
+            audioMode = "standard"
+            halveFrameRate = false
+            cropBars = false
+            moveToTrash = false
         }
     }
 
@@ -895,393 +905,18 @@ class WizardViewModel: ObservableObject {
         mergeOrder = order
     }
 
-    func backToCandidates() {
-        currentStep = .candidateSelection
-    }
-
-    func startEncoding() {
-        guard !selectedIds.isEmpty else { return }
-        lastRunWasMerge = false
-        lastRunWasTrimOnly = false
-        if isGif {
-            startGif()
-            return
-        }
-        if isMerge {
-            startMerge()
-            return
-        }
-        let targetDirs = customOutputFolder.map { [$0] }
-            ?? selectedCandidates.map { URL(fileURLWithPath: $0.file_path).deletingLastPathComponent() }
-        if AppRuntime.isSandboxed {
-            guard sandboxAccess.ensureWriteAccess(for: targetDirs) else {
-                grantedFolderCount = sandboxAccess.grantedFolderCount
-                return
-            }
-            grantedFolderCount = sandboxAccess.grantedFolderCount
-        }
-        lastRunWasTrimOnly = isTrimOnly
-        if !isTrimOnly {
-            persistCurrentSettings()
-        }
-        beginRun(total: selectedIds.count)
-
-        let toProcess = selectedCandidates.map { $0.file_path }
-        let tempDir = FileManager.default.temporaryDirectory
-        let resultJsonPath = tempDir.appendingPathComponent("videocrunch_batch_\(UUID().uuidString).json").path
-        // One path per line: --files splits on commas, and names contain them.
-        let fileListURL = tempDir.appendingPathComponent("videocrunch_files_\(UUID().uuidString).txt")
-        do {
-            try toProcess.map { $0 + "\n" }.joined().write(to: fileListURL, atomically: true, encoding: .utf8)
-        } catch {
-            isEncoding = false
-            errorMessage = L("vm.run.file_list_error_fmt", error.localizedDescription)
-            return
-        }
-
-        // Trimming never replaces the original (videocrunch keeps it anyway).
-        let trim = isTrimmed ? (start: trimStart, end: trimEnd) : nil
-        lastRunTrim = trim.flatMap { t in trimTarget.map { (path: $0.file_path, start: t.start) } }
-
-        lastRunSizeLimitMB = sizeLimitMB
-        if sizeLimitMB > 0 && !isTrimOnly {
-            // Under a size: fit.py picks bitrate and resolution itself.
-            var args = [
-                scriptDir.appendingPathComponent("fit.py").path,
-                "--files-from", fileListURL.path,
-                "--max-mb", String(sizeLimitMB),
-                "--codec", targetCodec,
-                "--json-out", resultJsonPath,
-                "--events"
-            ] + editArguments
-            if let outDir = customOutputFolder {
-                args.append(contentsOf: ["--output-dir", outDir.path])
-            }
-            if let trim {
-                args.append(contentsOf: ["--ss", String(format: "%.3f", trim.start),
-                                         "--to", String(format: "%.3f", trim.end)])
-            }
-            launchWithEvents(args, script: "fit.py", resultPath: resultJsonPath) { data in
-                try? FileManager.default.removeItem(at: fileListURL)
-                self.finishBatch(report: data.flatMap { try? JSONDecoder().decode(BatchReport.self, from: $0) })
-            }
-            return
-        }
-
-        var args = [
-            scriptDir.appendingPathComponent("batch.py").path,
-            "--files-from", fileListURL.path,
-            "--codec", targetCodec,
-            "--json-out", resultJsonPath,
-            "--events"
-        ] + editArguments
-        if let outDir = customOutputFolder {
-            args.append(contentsOf: ["--output-dir", outDir.path])
-        }
-        if isTrimOnly {
-            args.append(contentsOf: ["--video-mode", "copy"])
-        } else {
-            if scaleHeight > 0 {
-                args.append(contentsOf: ["--scale-height", String(scaleHeight)])
-            }
-            if let floor = effectiveMinSSIM {
-                args.append(contentsOf: ["--min-ssim", String(floor)])
-            }
-        }
-        if moveToTrash && !isTrimmed && !isTrimOnly && customOutputFolder == nil {
-            if AppRuntime.isSandboxed {
-                pendingSandboxedReplace = true
-            } else {
-                args.append("--replace")
-            }
-        }
-        if let trim {
-            args.append(contentsOf: ["--ss", String(format: "%.3f", trim.start),
-                                     "--to", String(format: "%.3f", trim.end)])
-        }
-
-        launchWithEvents(args, script: "batch.py", resultPath: resultJsonPath) { data in
-            try? FileManager.default.removeItem(at: fileListURL)
-            self.finishBatch(report: data.flatMap { try? JSONDecoder().decode(BatchReport.self, from: $0) })
-        }
-    }
-
-    private func startMerge() {
-        let clips = orderedMergeCandidates
-        guard clips.count >= 2 else { return }
-        let targetDirs = customOutputFolder.map { [$0] }
-            ?? clips.prefix(1).map { URL(fileURLWithPath: $0.file_path).deletingLastPathComponent() }
-        if AppRuntime.isSandboxed {
-            guard sandboxAccess.ensureWriteAccess(for: targetDirs) else {
-                grantedFolderCount = sandboxAccess.grantedFolderCount
-                return
-            }
-            grantedFolderCount = sandboxAccess.grantedFolderCount
-        }
-        lastRunWasMerge = true
-        lastRunWasTrimOnly = false
-        lastRunMergeClipCount = clips.count
-        lastRunSizeLimitMB = 0
-        lastRunTrim = nil
-        beginRun(total: 1)
-
-        let tempDir = FileManager.default.temporaryDirectory
-        let resultJsonPath = tempDir.appendingPathComponent("videocrunch_merge_\(UUID().uuidString).json").path
-        let fileListURL = tempDir.appendingPathComponent("videocrunch_merge_files_\(UUID().uuidString).txt")
-        do {
-            try clips.map { $0.file_path + "\n" }.joined().write(to: fileListURL, atomically: true, encoding: .utf8)
-        } catch {
-            isEncoding = false
-            errorMessage = L("vm.run.file_list_error_fmt", error.localizedDescription)
-            return
-        }
-
-        var args = [
-            scriptDir.appendingPathComponent("concat.py").path,
-            "--files-from", fileListURL.path,
-            "--json-out", resultJsonPath,
-            "--events",
-        ]
-        if let outDir = customOutputFolder {
-            args.append(contentsOf: ["--output-dir", outDir.path])
-        }
-        launchWithEvents(args, script: "concat.py", resultPath: resultJsonPath) { data in
-            try? FileManager.default.removeItem(at: fileListURL)
-            self.finishBatch(report: data.flatMap { try? JSONDecoder().decode(BatchReport.self, from: $0) })
-        }
-    }
-
-    /// Audio, frame rate and bars, the same for the run and its preview.
+    /// Audio, frame rate, manual crop and bars, the same for the run and its preview.
     /// "none" is the audio picker's third choice: original sound, left out.
     var editArguments: [String] {
         var args = ["--audio-mode", audioMode == "none" ? "standard" : audioMode]
         if audioMode == "none" { args.append("--no-audio") }
         if halveFrameRate && canHalveFrameRate { args.append("--half-fps") }
-        if cropBars { args.append("--crop-bars") }
+        if let crop = activeCropArgument {
+            args.append(contentsOf: ["--crop", crop])
+        } else if cropBars {
+            args.append("--crop-bars")
+        }
         return args
-    }
-
-    /// Clears the encode page for a run of `total` files.
-    private func beginRun(total: Int) {
-        pendingSandboxedReplace = false
-        currentStep = .encoding
-        isEncoding = true
-        logs = []
-        workers = [:]
-        completedFiles = []
-        liveSavedBytes = 0
-        batchProgress = BatchProgress()
-        completedCount = 0
-        failedCount = 0
-        totalToEncode = total
-        wasCancelled = false
-        encodeStartedAt = Date()
-        DockProgress.show(0)
-        batchResults = []
-        gifResult = nil
-        suggestedFloor = nil
-        retryEligibleCandidates = []
-    }
-
-    /// Runs a script that speaks batch.py's --events, feeding the encode
-    /// page; `finish` gets its --json-out file once it exits (nil if none).
-    private func launchWithEvents(_ args: [String], script: String, resultPath: String,
-                                  finish: @escaping (Data?) -> Void) {
-        let cmdSummary = "$ " + ([script] + args.dropFirst()).joined(separator: " ")
-        logs.append(cmdSummary)
-        let python = resolvePythonPath()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = args
-            proc.environment = WizardViewModel.toolEnvironment()
-
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = pipe
-
-            DispatchQueue.main.async {
-                self.currentProcess = proc
-            }
-
-            let fileHandle = pipe.fileHandleForReading
-            let lineBuffer = LineBuffer()
-            fileHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else { return }
-                let lines = lineBuffer.lines(after: data)
-                guard !lines.isEmpty else { return }
-
-                DispatchQueue.main.async {
-                    self.parseBatchOutput(lines)
-                }
-            }
-
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                fileHandle.readabilityHandler = nil
-                let data = try? Data(contentsOf: URL(fileURLWithPath: resultPath))
-                try? FileManager.default.removeItem(atPath: resultPath)
-                DispatchQueue.main.async {
-                    self.isEncoding = false
-                    self.currentProcess = nil
-                    finish(data)
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isEncoding = false
-                    self.errorMessage = L("vm.run.exec_error_fmt", script, error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    func cancelEncoding() {
-        wasCancelled = true
-        currentProcess?.terminate()
-        currentProcess = nil
-        isEncoding = false
-        logs.append(L("vm.run.cancelled_log"))
-    }
-
-    func parseBatchOutput(_ lines: [String]) {
-        defer { DockProgress.show(isEncoding ? overallFraction : nil) }
-        for line in lines {
-            guard let event = BatchEvent.decode(line) else {
-                // Anything else is a message (a traceback, a warning): keep it.
-                logs.append(line)
-                if logs.count > 500 { logs.removeFirst() }
-                continue
-            }
-            batchProgress.apply(event)
-        }
-        workers = batchProgress.workers
-        completedFiles = batchProgress.completedFiles
-        liveSavedBytes = batchProgress.liveSavedBytes
-        completedCount = batchProgress.completed
-        failedCount = batchProgress.failed
-    }
-
-    // MARK: - Active Job Metadata for Encode Stage
-
-    func candidate(forPath path: String) -> Candidate? {
-        if !path.isEmpty, let match = candidates.first(where: { $0.file_path == path }) {
-            return match
-        }
-        if totalToEncode == 1 {
-            return selectedCandidates.first
-        }
-        return nil
-    }
-
-    var activeTargetSummary: String {
-        if isGif {
-            return L("vm.target.gif_fmt", gifFPS, gifWidth)
-        }
-        if lastRunWasMerge || isMerge {
-            let count = lastRunMergeClipCount > 0 ? lastRunMergeClipCount : orderedMergeCandidates.count
-            return L("vm.target.merge_fmt", count)
-        }
-        if lastRunWasTrimOnly || isTrimOnly {
-            return L("vm.target.stream_copy")
-        }
-        if lastRunSizeLimitMB > 0 || sizeLimitMB > 0 {
-            let limit = lastRunSizeLimitMB > 0 ? lastRunSizeLimitMB : sizeLimitMB
-            return L("vm.target.size_limit_fmt", limit, targetCodec.uppercased())
-        }
-        var parts = [targetCodec.uppercased(), qualityBalance.label]
-        if scaleHeight > 0 {
-            parts.append("\(scaleHeight)p")
-        }
-        if halveFrameRate && canHalveFrameRate {
-            parts.append("30 fps")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    var activeAudioSummary: String? {
-        if isGif || lastRunWasMerge || isMerge {
-            return nil
-        }
-        if lastRunWasTrimOnly || isTrimOnly {
-            return L("vm.audio.copy")
-        }
-        switch audioMode {
-        case "enhanced": return L("vm.audio.enhanced")
-        case "none": return L("vm.audio.none")
-        default: return L("vm.audio.copy")
-        }
-    }
-
-    private func finishBatch(report: BatchReport?) {
-        var results = report?.results ?? []
-        let shouldTrashOriginals = pendingSandboxedReplace
-        pendingSandboxedReplace = false
-        if shouldTrashOriginals && !wasCancelled {
-            for i in results.indices {
-                guard results[i].status == "success",
-                      let srcPath = results[i].path,
-                      let outPath = results[i].output_path else { continue }
-                let srcURL = URL(fileURLWithPath: srcPath)
-                let outURL = URL(fileURLWithPath: outPath)
-                if let replaced = SandboxAccessManager.replaceOriginalWithTrash(original: srcURL, encoded: outURL) {
-                    results[i].output_path = replaced.path
-                }
-            }
-        }
-        self.batchResults = results
-        self.actualSavedBytes = self.batchResults.reduce(0) { $0 + ($1.saved_bytes ?? 0) }
-        // The report is final: it also knows a file the events never
-        // finished (batch.py killed mid-run).
-        if report != nil {
-            self.completedCount = self.batchResults.filter { $0.status == "success" }.count
-            self.failedCount = self.batchResults.filter { $0.status == "failed" }.count
-        }
-
-        let failedWithSSIM = self.batchResults.filter { ($0.status == "failed") && ($0.ssim != nil) }
-        if !failedWithSSIM.isEmpty {
-            let ssims = failedWithSSIM.compactMap { $0.ssim }
-            if let lowest = ssims.min() {
-                self.suggestedFloor = (lowest * 100).rounded() / 100.0 - 0.01
-                let failedPaths = Set(failedWithSSIM.compactMap { $0.path })
-                self.retryEligibleCandidates = candidates.filter { failedPaths.contains($0.file_path) }
-            }
-        }
-
-        self.currentStep = .completed
-
-        if defaults != nil {
-            if lastRunSizeLimitMB > 0 || lastRunWasTrimOnly {
-                LifetimeStats.recordExtra(savedBytes: actualSavedBytes, count: completedCount, defaults: defaults)
-            }
-            refreshLifetimeStats()
-        }
-
-        if completedCount > 0 && !wasCancelled {
-            Haptics.tap(.levelChange)
-        }
-
-        DockProgress.show(nil)
-        let title = wasCancelled ? L("vm.notify.cancelled_title") : L("vm.notify.done_title")
-        let body: String
-        if wasCancelled {
-            body = L("vm.notify.cancelled_body_fmt", completedCount, totalToEncode)
-        } else if lastRunWasTrimOnly && completedCount > 0 {
-            body = L("vm.notify.trimmed_body")
-        } else if lastRunWasMerge && completedCount > 0 {
-            body = L("vm.notify.merged_body")
-        } else {
-            body = L("vm.notify.done_body_fmt", completedCount, totalToEncode, formatBytes(max(0, actualSavedBytes)))
-        }
-        Notifier.notify(title: title, body: body)
-    }
-
-    func retryFailedWithNewFloor() {
-        guard let floor = suggestedFloor else { return }
-        self.minSSIMOverride = floor
-        self.selectedIds = Set(retryEligibleCandidates.map { $0.id })
-        self.startEncoding()
     }
 
     /// Runtime environment for bundled helpers/Python or dev Homebrew setup.
@@ -1292,277 +927,15 @@ class WizardViewModel: ObservableObject {
     /// Last non-empty line of a script's stderr, without ANSI colours or the
     /// carriage-return progress counter.
     nonisolated static func lastMessage(_ data: Data) -> String? {
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        return stripANSI(text)
-            .components(separatedBy: CharacterSet(charactersIn: "\r\n"))
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .last { !$0.isEmpty }
+        ProcessRunner.lastMessage(data)
     }
 
     /// Colours and cursor moves (batch.py redraws its table in place).
     nonisolated static func stripANSI(_ text: String) -> String {
-        text.replacingOccurrences(of: "\u{1B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
-    }
-
-    // MARK: - GIF
-
-    /// GIF mode is on and there is one video to make it from.
-    var isGif: Bool {
-        outputMode == .gif && trimTarget != nil
-    }
-
-    /// The part of the video the GIF shows: the trim, set up on the options page.
-    var gifRange: (start: Double, end: Double)? {
-        guard let c = trimTarget, let duration = c.duration_sec else { return nil }
-        return c.id == trimId ? (trimStart, trimEnd) : (0, duration)
-    }
-
-    /// Changes whenever the expected GIF size would.
-    var gifEstimateKey: String {
-        guard isGif, let range = gifRange else { return "" }
-        return String(format: "%d-%d-%.0f-%.2f-%.2f-%.2f", gifWidth, gifFPS, gifQuality, gifSpeed,
-                      range.start, range.end)
-    }
-
-    private func gifArguments(for c: Candidate, range: (start: Double, end: Double)) -> [String] {
-        [scriptDir.appendingPathComponent("gif.py").path, c.file_path,
-         "--ss", String(format: "%.3f", range.start), "--to", String(format: "%.3f", range.end),
-         "--width", String(gifWidth), "--fps", String(gifFPS), "--quality", String(Int(gifQuality)),
-         "--speed", String(gifSpeed)]
-    }
-
-    /// Re-estimates the GIF size half a second after the last change — the
-    /// trim handles fire on every pixel they move.
-    func requestGifEstimate() {
-        estimateWork?.cancel()
-        estimateGeneration += 1
-        guard isGif, let c = trimTarget, let range = gifRange, range.end > range.start else {
-            gifEstimate = nil
-            isEstimatingGif = false
-            return
-        }
-        let generation = estimateGeneration
-        let args = gifArguments(for: c, range: range) + ["--estimate"]
-        let python = resolvePythonPath()
-        isEstimatingGif = true
-        let work = DispatchWorkItem {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = args
-            proc.environment = WizardViewModel.toolEnvironment()
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = FileHandle.nullDevice
-            var estimate: GifEstimate?
-            if (try? proc.run()) != nil {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                estimate = try? JSONDecoder().decode(GifEstimate.self, from: data)
-            }
-            DispatchQueue.main.async {
-                guard generation == self.estimateGeneration else { return }
-                self.gifEstimate = estimate
-                self.isEstimatingGif = false
-            }
-        }
-        estimateWork = work
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5, execute: work)
-    }
-
-    private func startGif() {
-        guard let c = trimTarget, let range = gifRange else { return }
-        let targetDirs = customOutputFolder.map { [$0] }
-            ?? [URL(fileURLWithPath: c.file_path).deletingLastPathComponent()]
-        if AppRuntime.isSandboxed {
-            guard sandboxAccess.ensureWriteAccess(for: targetDirs) else {
-                grantedFolderCount = sandboxAccess.grantedFolderCount
-                return
-            }
-            grantedFolderCount = sandboxAccess.grantedFolderCount
-        }
-        lastRunSizeLimitMB = 0
-        beginRun(total: 1)
-        lastRunTrim = nil
-        let resultPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("videocrunch_gif_\(UUID().uuidString).json").path
-        var args = gifArguments(for: c, range: range) + ["--json-out", resultPath, "--events"]
-        if let outDir = customOutputFolder {
-            args.append(contentsOf: ["--output-dir", outDir.path])
-        }
-        launchWithEvents(args, script: "gif.py", resultPath: resultPath) { data in
-            self.finishGif(data.flatMap { try? JSONDecoder().decode(GifResult.self, from: $0) })
-        }
-    }
-
-    private func finishGif(_ result: GifResult?) {
-        gifResult = result ?? GifResult(status: wasCancelled ? "cancelled" : "failed",
-                                        output_path: nil, size_bytes: nil, width: nil, height: nil,
-                                        frames: nil, reason: wasCancelled ? L("encoding.cancelled") : L("vm.gif.no_result"),
-                                        encoder: nil)
-        completedCount = gifResult?.isSuccess == true ? 1 : 0
-        failedCount = 1 - completedCount
-        currentStep = .completed
-        if result?.isSuccess == true {
-            Haptics.tap(.levelChange)
-        }
-        DockProgress.show(nil)
-        if let result, result.isSuccess, let path = result.output_path {
-            Notifier.notify(title: L("vm.gif.notify_title"),
-                            body: L("vm.gif.notify_body_fmt", URL(fileURLWithPath: path).lastPathComponent, formatBytes(result.size_bytes ?? 0)))
-        }
-    }
-
-    // MARK: - Preview
-
-    /// The file a preview is being made for, while it runs.
-    @Published var previewingId: String?
-    @Published var previewError: String?
-
-    /// Encodes the hardest few seconds of `candidate` with the current
-    /// settings (videocrunch.py --preview) and hands back what to compare.
-    func makePreview(for candidate: Candidate, completion: @escaping (Comparison) -> Void) {
-        guard previewingId == nil else { return }
-        previewingId = candidate.id
-        previewError = nil
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("videocrunch-preview-\(UUID().uuidString)")
-        var args = [scriptDir.appendingPathComponent("videocrunch.py").path, candidate.file_path,
-                    "--preview", dir.path, "--codec", targetCodec] + editArguments
-        if scaleHeight > 0 && candidate.shortSide > scaleHeight {
-            args += ["--scale-height", String(scaleHeight)]
-        }
-        if isTrimmed, candidate.id == trimTarget?.id {
-            args += ["--ss", String(format: "%.3f", trimStart), "--to", String(format: "%.3f", trimEnd)]
-        }
-        if let floor = effectiveMinSSIM {
-            args += ["--min-ssim", String(floor)]
-        }
-        let python = resolvePythonPath()
-        let name = candidate.filename
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = args
-            proc.environment = WizardViewModel.toolEnvironment()
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            var result: PreviewResult?
-            if (try? proc.run()) != nil {
-                proc.waitUntilExit()
-                if let data = try? Data(contentsOf: dir.appendingPathComponent("preview.json")) {
-                    result = try? JSONDecoder().decode(PreviewResult.self, from: data)
-                }
-            }
-            DispatchQueue.main.async {
-                self.previewingId = nil
-                guard let result else {
-                    self.previewError = L("vm.preview.failed_fmt", name)
-                    return
-                }
-                let verdict = result.meets_target ? L("vm.preview.meets_target")
-                                                  : L("vm.preview.below_target")
-                completion(Comparison(
-                    source: URL(fileURLWithPath: result.source),
-                    encoded: URL(fileURLWithPath: result.preview),
-                    title: L("vm.preview.title_fmt", name),
-                    note: L("vm.preview.note_fmt", result.quality, result.ssim, verdict, result.saved_pct)))
-            }
-        }
-    }
-
-    // MARK: - Media Inspector
-
-    func inspect(_ url: URL) {
-        inspectGeneration += 1
-        let generation = inspectGeneration
-        inspectedTarget = InspectedTarget(url: url)
-        inspection = nil
-        inspectionError = nil
-        isInspecting = true
-
-        let python = resolvePythonPath()
-        let script = scriptDir.appendingPathComponent("inspect_media.py").path
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = [script, url.path, "--json"]
-            proc.environment = WizardViewModel.toolEnvironment()
-
-            let pipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = errPipe
-
-            var decoded: MediaInspection?
-            var errText: String?
-            do {
-                try proc.run()
-                let errBuffer = LineBuffer()
-                let errReader = DispatchGroup()
-                errReader.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    errBuffer.store(errPipe.fileHandleForReading.readDataToEndOfFile())
-                    errReader.leave()
-                }
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                errReader.wait()
-                if proc.terminationStatus == 0 {
-                    decoded = try? JSONDecoder().decode(MediaInspection.self, from: data)
-                    if decoded == nil {
-                        errText = L("vm.inspect.decode_error")
-                    }
-                } else {
-                    errText = WizardViewModel.lastMessage(errBuffer.stored) ?? L("vm.inspect.failed")
-                }
-            } catch {
-                errText = error.localizedDescription
-            }
-
-            DispatchQueue.main.async {
-                guard generation == self.inspectGeneration else { return }
-                self.isInspecting = false
-                self.inspection = decoded
-                self.inspectionError = errText
-            }
-        }
-    }
-
-    func closeInspector() {
-        inspectGeneration += 1
-        isInspecting = false
-        inspectedTarget = nil
+        ProcessRunner.stripANSI(text)
     }
 
     func resolvePythonPath() -> String {
         AppRuntime.resolvePythonPath(scriptDir: scriptDir)
-    }
-}
-
-/// Turns a pipe's chunks into whole lines. A read can stop mid-line, and
-/// batch.py ends its redraws with "\r" as often as with "\n". Splitting on
-/// bytes is safe for UTF-8: 0x0A and 0x0D never occur inside a character.
-/// Used from one reader thread at a time, never concurrently.
-final class LineBuffer: @unchecked Sendable {
-    private var pending = Data()
-    private(set) var stored = Data()
-
-    func store(_ data: Data) {
-        stored = data
-    }
-
-    func lines(after data: Data) -> [String] {
-        pending.append(data)
-        var lines: [String] = []
-        while let end = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-            let raw = pending.subdata(in: pending.startIndex..<end)
-            pending = pending.subdata(in: (end + 1)..<pending.endIndex)
-            let line = WizardViewModel.stripANSI(String(decoding: raw, as: UTF8.self))
-            if !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                lines.append(line)
-            }
-        }
-        return lines
     }
 }

@@ -13,7 +13,8 @@ let package = Package(
         .executableTarget(
             name: "VideoCrunch",
             path: "Sources/VideoCrunch",
-            resources: [.process("Resources")]
+            resources: [.process("Resources")],
+            swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]
         ),
         .testTarget(
             name: "VideoCrunchTests",

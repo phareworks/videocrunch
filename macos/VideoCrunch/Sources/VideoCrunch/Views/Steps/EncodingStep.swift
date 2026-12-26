@@ -4,7 +4,6 @@ import SwiftUI
 /// Step 4: studio telemetry & live encoding progress.
 struct EncodingStep: View {
     @ObservedObject var vm: WizardViewModel
-    @StateObject private var systemLoad = SystemLoadMonitor()
     @State private var selectedWorkerId: Int?
     @State private var showLog = false
     @State private var copiedLog = false
@@ -36,21 +35,6 @@ struct EncodingStep: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity)
-        }
-        .onAppear {
-            if vm.isEncoding {
-                systemLoad.start()
-            }
-        }
-        .onChange(of: vm.isEncoding) { _, active in
-            if active {
-                systemLoad.start()
-            } else {
-                systemLoad.stop()
-            }
-        }
-        .onDisappear {
-            systemLoad.stop()
         }
     }
 
@@ -441,95 +425,19 @@ struct EncodingStep: View {
 
             if vm.isEncoding {
                 Divider().opacity(0.45)
-                hardwareLoadBar(worker: worker)
+                HardwareLoadBar(
+                    isEncoding: vm.isEncoding,
+                    isCopyMode: vm.lastRunWasMerge || vm.isMerge || vm.lastRunWasTrimOnly || vm.isTrimOnly || worker?.detailCode == "copy_mode",
+                    isGif: vm.isGif,
+                    isFinalize: worker?.phase == "finalize" || worker?.detailCode == "finalizing" || worker?.detailCode == "verifying_integrity" || worker?.detailCode == "integrity_verified",
+                    isCheck: worker?.phase == "check",
+                    isEncode: worker?.phase == "encode",
+                    targetCodec: vm.targetCodec
+                )
             }
         }
         .padding(16)
         .cardBackground()
-    }
-
-    private func hardwareLoadBar(worker: WorkerStatus?) -> some View {
-        let badge = activeHardwareBadge(worker: worker)
-        return HStack(spacing: 12) {
-            Chip(
-                text: badge.label,
-                icon: badge.icon,
-                tint: badge.accent ? .brandTeal : .secondary
-            )
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 12) {
-                loadGauge(label: "CPU", percent: systemLoad.cpuPercent)
-                if let gpu = systemLoad.gpuPercent {
-                    loadGauge(label: "GPU", percent: gpu)
-                }
-            }
-        }
-    }
-
-    private func activeHardwareBadge(worker: WorkerStatus?) -> (label: String, icon: String, accent: Bool) {
-        if vm.lastRunWasMerge || vm.isMerge || vm.lastRunWasTrimOnly || vm.isTrimOnly || worker?.detailCode == "copy_mode" {
-            return (L("completed.stream_copy"), "scissors", false)
-        }
-        if vm.isGif {
-            if (systemLoad.gpuPercent ?? 0) >= 15 {
-                return (L("encoding.telemetry.hardware_cpu_gpu"), "cpu", true)
-            }
-            return (L("encoding.telemetry.hardware_cpu"), "cpu", false)
-        }
-        if worker?.phase == "check" {
-            return (L("encoding.telemetry.hardware_cpu_ssim"), "eye", true)
-        }
-        if worker?.phase == "encode" {
-            if vm.targetCodec == "av1" {
-                return (L("encoding.telemetry.hardware_cpu_av1"), "cpu", true)
-            }
-            return (L("encoding.telemetry.hardware_media_engine"), "bolt.horizontal.circle.fill", true)
-        }
-        return (L("encoding.telemetry.hardware_cpu"), "cpu", false)
-    }
-
-    private func loadGauge(label: String, percent: Int?) -> some View {
-        let clamped = percent.map { max(0, min(100, $0)) }
-        let tint: Color = {
-            guard let clamped else { return .secondary }
-            if clamped > 90 { return .red }
-            if clamped >= 70 { return .orange }
-            return .brandTeal
-        }()
-        let barFraction = CGFloat(clamped ?? 0) / 100.0
-        let valueText = clamped.map { "\($0) %" } ?? L("encoding.telemetry.measuring")
-
-        return HStack(spacing: 6) {
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.10))
-                    if clamped != nil {
-                        Capsule()
-                            .fill(tint)
-                            .frame(width: max(3, geo.size.width * barFraction))
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
-                    }
-                }
-            }
-            .frame(width: 44, height: 5)
-
-            Text(valueText)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(clamped == nil ? .secondary : .primary)
-                .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: 32, alignment: .trailing)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label) \(valueText)")
     }
 
     private func shouldShowTelemetry(for worker: WorkerStatus?) -> Bool {
@@ -540,7 +448,7 @@ struct EncodingStep: View {
             return true
         }
         guard let worker else { return false }
-        return worker.pass > 0 || worker.phase == "encode" || worker.phase == "check"
+        return worker.pass > 0 || worker.phase == "encode" || worker.phase == "check" || worker.phase == "finalize"
     }
 
     @ViewBuilder
@@ -567,9 +475,10 @@ struct EncodingStep: View {
                         )
                     }
                 } else {
-                    let isCheck = worker?.phase == "check"
-                    let rawSpeed = isCheck ? worker?.lastPassSpeed : (worker?.speed ?? worker?.lastPassSpeed)
-                    let rawBitrate = isCheck ? worker?.lastPassBitrate : (worker?.bitrate ?? worker?.lastPassBitrate)
+                    let isCheckOrFinalize = worker?.phase == "check" || worker?.phase == "finalize"
+                        || worker?.detailCode == "finalizing" || worker?.detailCode == "verifying_integrity"
+                    let rawSpeed = isCheckOrFinalize ? worker?.lastPassSpeed : (worker?.speed ?? worker?.lastPassSpeed)
+                    let rawBitrate = isCheckOrFinalize ? worker?.lastPassBitrate : (worker?.bitrate ?? worker?.lastPassBitrate)
                     let speedText = formatLiveSpeed(rawSpeed)
                     let bitrateText = formatLiveBitrate(rawBitrate)
                     let third = thirdTelemetryTile(worker: worker)
@@ -578,12 +487,12 @@ struct EncodingStep: View {
                         telemetryTile(
                             title: L("encoding.telemetry.speed"),
                             value: speedText ?? L("encoding.telemetry.measuring"),
-                            tint: (!isCheck && speedText != nil) ? Color.brandTeal : Color.secondary
+                            tint: (!isCheckOrFinalize && speedText != nil) ? Color.brandTeal : Color.secondary
                         )
                         telemetryTile(
                             title: L("encoding.telemetry.bitrate"),
                             value: bitrateText ?? L("encoding.telemetry.measuring"),
-                            tint: (!isCheck && bitrateText != nil) ? Color.primary : Color.secondary
+                            tint: (!isCheckOrFinalize && bitrateText != nil) ? Color.primary : Color.secondary
                         )
                         telemetryTile(
                             title: third.title,
@@ -677,8 +586,12 @@ struct EncodingStep: View {
                     passAttemptRow(attempt)
                 }
 
+                let isFinalizing = worker.phase == "finalize"
+                    || worker.detailCode == "finalizing"
+                    || worker.detailCode == "verifying_integrity"
+                    || worker.detailCode == "integrity_verified"
                 let activePassRecorded = worker.pass > 0 && worker.passHistory.contains(where: { $0.pass == worker.pass })
-                if worker.status == "running" && worker.pass > 0 && !activePassRecorded {
+                if worker.status == "running" && worker.pass > 0 && !activePassRecorded && !isFinalizing {
                     let passTitle = worker.q > 0
                         ? L("encoding.pass_q_fmt", worker.pass, worker.q)
                         : L("encoding.pass_fmt", worker.pass)
@@ -701,15 +614,22 @@ struct EncodingStep: View {
                 )
             }
 
-            let isFinalizing = worker?.detailCode == "finalizing"
+            let showFinalizing = worker?.phase == "finalize"
+                || worker?.detailCode == "finalizing"
+                || worker?.detailCode == "verifying_integrity"
                 || worker?.detailCode == "integrity_verified"
-                || worker?.detail?.contains("Faststart") == true
-                || worker?.detail?.contains("Integrität") == true
-            if isFinalizing {
+            if showFinalizing {
+                let isVerified = worker?.detailCode == "integrity_verified"
+                let subtitle: String = {
+                    if worker?.detailCode == "verifying_integrity", let pct = worker?.progress, pct > 0 {
+                        return L("encoding.detail.verifying_integrity_pct_fmt", pct)
+                    }
+                    return worker?.detail ?? L("encoding.finalizing_sub")
+                }()
                 pipelineStepRow(
-                    state: (worker?.detailCode == "integrity_verified" || worker?.detail?.contains("Integrität") == true) ? .done : .active,
+                    state: isVerified ? .done : .active,
                     title: L("encoding.finalizing"),
-                    subtitle: worker?.detail ?? L("encoding.finalizing_sub")
+                    subtitle: subtitle
                 )
             }
         }
@@ -916,46 +836,52 @@ struct EncodingStep: View {
 
     private var protocolDisclosure: some View {
         DisclosureGroup(isExpanded: $showLog) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(L("encoding.log.lines_fmt", vm.logs.count))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    Spacer()
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(vm.logs.joined(separator: "\n"), forType: .string)
-                        copiedLog = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copiedLog = false
+            if showLog {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(L("encoding.log.lines_fmt", vm.logs.count))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(vm.logs.joined(separator: "\n"), forType: .string)
+                            copiedLog = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedLog = false
+                            }
+                        } label: {
+                            Label(copiedLog ? L("action.copied") : L("encoding.log.copy"),
+                                  systemImage: copiedLog ? "checkmark" : "doc.on.doc")
                         }
-                    } label: {
-                        Label(copiedLog ? L("action.copied") : L("encoding.log.copy"),
-                              systemImage: copiedLog ? "checkmark" : "doc.on.doc")
+                        .controlSize(.small)
+                        .disabled(vm.logs.isEmpty)
                     }
-                    .controlSize(.small)
-                    .disabled(vm.logs.isEmpty)
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(vm.logs.suffix(200).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(vm.logs.suffix(200).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .textSelection(.enabled)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .textSelection(.enabled)
+                    .frame(height: 150)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+                    )
                 }
-                .frame(height: 150)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.black.opacity(0.25))
-                )
+                .padding(.top, 6)
             }
-            .padding(.top, 6)
         } label: {
             HStack(spacing: 6) {
                 Text(L("encoding.log"))
@@ -988,6 +914,12 @@ struct EncodingStep: View {
         if vm.lastRunWasMerge { return L("encoding.merge_running") }
         if vm.lastRunWasTrimOnly { return L("encoding.trim_running") }
         if worker.phase == "gif" { return L("encoding.gif_running") }
+        if worker.phase == "finalize"
+            || worker.detailCode == "finalizing"
+            || worker.detailCode == "verifying_integrity"
+            || worker.detailCode == "integrity_verified" {
+            return L("encoding.finalizing")
+        }
         if worker.phase == "check" {
             return L("encoding.pass_check_fmt", max(worker.pass, 1))
         }
@@ -1029,5 +961,116 @@ struct EncodingStep: View {
     private func elapsedString(from start: Date, to now: Date) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(start)))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+/// Isolated child view owning `SystemLoadMonitor` so 1 Hz CPU/GPU ticks
+/// never re-render the rest of `EncodingStep`.
+private struct HardwareLoadBar: View {
+    let isEncoding: Bool
+    let isCopyMode: Bool
+    let isGif: Bool
+    let isFinalize: Bool
+    let isCheck: Bool
+    let isEncode: Bool
+    let targetCodec: String
+
+    @StateObject private var systemLoad = SystemLoadMonitor()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let badge = activeHardwareBadge
+        HStack(spacing: 12) {
+            Chip(
+                text: badge.label,
+                icon: badge.icon,
+                tint: badge.accent ? .brandTeal : .secondary
+            )
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 12) {
+                loadGauge(label: "CPU", percent: systemLoad.cpuPercent)
+                if let gpu = systemLoad.gpuPercent {
+                    loadGauge(label: "GPU", percent: gpu)
+                }
+            }
+        }
+        .onAppear {
+            if isEncoding { systemLoad.start() }
+        }
+        .onChange(of: isEncoding) { _, active in
+            if active { systemLoad.start() } else { systemLoad.stop() }
+        }
+        .onDisappear {
+            systemLoad.stop()
+        }
+    }
+
+    private var activeHardwareBadge: (label: String, icon: String, accent: Bool) {
+        if isCopyMode {
+            return (L("completed.stream_copy"), "scissors", false)
+        }
+        if isGif {
+            if (systemLoad.gpuPercent ?? 0) >= 15 {
+                return (L("encoding.telemetry.hardware_cpu_gpu"), "cpu", true)
+            }
+            return (L("encoding.telemetry.hardware_cpu"), "cpu", false)
+        }
+        if isFinalize {
+            return (L("encoding.telemetry.hardware_cpu"), "cpu", false)
+        }
+        if isCheck {
+            return (L("encoding.telemetry.hardware_cpu_ssim"), "eye", true)
+        }
+        if isEncode {
+            if targetCodec == "av1" {
+                return (L("encoding.telemetry.hardware_cpu_av1"), "cpu", true)
+            }
+            return (L("encoding.telemetry.hardware_media_engine"), "bolt.horizontal.circle.fill", true)
+        }
+        return (L("encoding.telemetry.hardware_cpu"), "cpu", false)
+    }
+
+    private func loadGauge(label: String, percent: Int?) -> some View {
+        let clamped = percent.map { max(0, min(100, $0)) }
+        let tint: Color = {
+            guard let clamped else { return .secondary }
+            if clamped > 90 { return .red }
+            if clamped >= 70 { return .orange }
+            return .brandTeal
+        }()
+        let barFraction = CGFloat(clamped ?? 0) / 100.0
+        let valueText = clamped.map { "\($0) %" } ?? L("encoding.telemetry.measuring")
+
+        return HStack(spacing: 6) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.10))
+                    if clamped != nil {
+                        Capsule()
+                            .fill(tint)
+                            .frame(width: max(3, geo.size.width * barFraction))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
+                    }
+                }
+            }
+            .frame(width: 44, height: 5)
+
+            Text(valueText)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(clamped == nil ? .secondary : .primary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 32, alignment: .trailing)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) \(valueText)")
     }
 }

@@ -91,14 +91,16 @@ final class SystemLoadMonitor: ObservableObject {
     @Published private(set) var cpuPercent: Int?
     @Published private(set) var gpuPercent: Int?
 
-    private var timer: Timer?
+    nonisolated(unsafe) private var timer: Timer?
     private var previousTicks: CPUTicks?
+    private var isSampling = false
+
+    deinit {
+        timer?.invalidate()
+    }
 
     func start() {
         guard timer == nil else { return }
-        previousTicks = CPUTicks.readHostCPUTicks()
-        gpuPercent = SystemTelemetry.readGPUUtilizationPercent()
-
         let created = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.sample()
@@ -106,22 +108,37 @@ final class SystemLoadMonitor: ObservableObject {
         }
         RunLoop.main.add(created, forMode: .common)
         timer = created
+        sample()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
         previousTicks = nil
+        isSampling = false
         cpuPercent = nil
         gpuPercent = nil
     }
 
     private func sample() {
-        let currentTicks = CPUTicks.readHostCPUTicks()
-        if let prev = previousTicks, let curr = currentTicks {
-            cpuPercent = CPUTicks.usagePercent(previous: prev, current: curr)
+        guard !isSampling else { return }
+        isSampling = true
+        let prev = previousTicks
+        Task.detached(priority: .utility) {
+            let currentTicks = CPUTicks.readHostCPUTicks()
+            let gpu = SystemTelemetry.readGPUUtilizationPercent()
+            let cpu: Int? = {
+                guard let prev, let curr = currentTicks else { return nil }
+                return CPUTicks.usagePercent(previous: prev, current: curr)
+            }()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSampling = false
+                guard self.timer != nil else { return }
+                self.previousTicks = currentTicks
+                if let cpu { self.cpuPercent = cpu }
+                self.gpuPercent = gpu
+            }
         }
-        previousTicks = currentTicks
-        gpuPercent = SystemTelemetry.readGPUUtilizationPercent()
     }
 }

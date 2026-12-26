@@ -234,6 +234,8 @@ struct Comparison: Identifiable, Codable, Hashable {
     let encoded: URL
     /// Where the encode starts in the source (seconds) when it was trimmed.
     var offset: Double = 0
+    /// Optional ffmpeg `W:H:X:Y` crop applied to `source` before comparing frames.
+    var crop: String? = nil
     /// Shown instead of the file name, e.g. for a preview of a file.
     var title: String? = nil
     /// What was measured, shown under the title.
@@ -344,7 +346,8 @@ struct ComparisonSheet: View {
                 frames = try await FrameGrabber.frames(source: comparison.source,
                                                        encoded: comparison.encoded,
                                                        at: position.fraction,
-                                                       sourceOffset: comparison.offset)
+                                                       sourceOffset: comparison.offset,
+                                                       sourceCrop: comparison.crop)
             } catch {
                 failure = L("comparison.load_error")
             }
@@ -421,10 +424,21 @@ private struct SplitImage: View {
 /// Pulls the same frame out of source and encode with ffmpeg, both through
 /// the same scaler and colour conversion so neither is favoured.
 enum FrameGrabber {
+    static func isValidCropFilter(_ crop: String) -> Bool {
+        crop.range(of: "^\\d+:\\d+:\\d+:\\d+$", options: .regularExpression) != nil
+    }
+
+    enum FrameGrabberError: Error, Equatable {
+        case invalidCropFilter
+    }
+
     static func frames(source: URL, encoded: URL, at position: Double,
-                       sourceOffset: Double = 0) async throws
+                       sourceOffset: Double = 0, sourceCrop: String? = nil) async throws
         -> (source: NSImage, encoded: NSImage) {
-        try await Task.detached(priority: .userInitiated) {
+        if let sourceCrop, !isValidCropFilter(sourceCrop) {
+            throw FrameGrabberError.invalidCropFilter
+        }
+        return try await Task.detached(priority: .userInitiated) {
             let env = WizardViewModel.toolEnvironment()
             let (width, height, duration) = try probe(encoded, env: env)
             let time = max(0, duration * position)
@@ -433,12 +447,13 @@ enum FrameGrabber {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: dir) }
             let filter = "scale=\(width):\(height):flags=bicubic:out_color_matrix=bt709,format=rgb24"
+            let sourceFilter = sourceCrop.map { "crop=\($0),\(filter)" } ?? filter
             let sourcePNG = dir.appendingPathComponent("source.png")
             let encodedPNG = dir.appendingPathComponent("encoded.png")
-            for (input, output, at) in [(source, sourcePNG, time + sourceOffset),
-                                        (encoded, encodedPNG, time)] {
+            for (input, output, at, vf) in [(source, sourcePNG, time + sourceOffset, sourceFilter),
+                                            (encoded, encodedPNG, time, filter)] {
                 try run(["ffmpeg", "-v", "error", "-y", "-ss", String(format: "%.3f", at),
-                         "-i", input.path, "-frames:v", "1", "-vf", filter, output.path], env: env)
+                         "-i", input.path, "-frames:v", "1", "-vf", vf, output.path], env: env)
             }
             guard let sourceImage = NSImage(contentsOf: sourcePNG),
                   let encodedImage = NSImage(contentsOf: encodedPNG) else {
@@ -469,9 +484,12 @@ enum FrameGrabber {
         if let first = args.first, let toolURL = AppRuntime.executableURL(for: first, env: env) {
             proc.executableURL = toolURL
             proc.arguments = Array(args.dropFirst())
-        } else {
+        } else if !AppRuntime.isSandboxed {
+            // Dev builds only: resolve via PATH. Never in the sandboxed (MAS) build.
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             proc.arguments = args
+        } else {
+            throw CocoaError(.executableNotLoadable)
         }
         proc.environment = env
         let pipe = Pipe()

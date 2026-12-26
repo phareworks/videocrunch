@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct AppLanguage: Identifiable, Hashable {
     let code: String
@@ -26,8 +27,13 @@ enum L10n {
         "de", "en", "en-GB", "es", "fr", "it", "nl", "pl", "pt-PT", "pt-BR", "ja",
     ]
 
+    private static let languageOverrideLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
     /// When non-nil and valid, overrides the system language live inside the app.
-    static var languageOverride: String? = nil
+    static var languageOverride: String? {
+        get { languageOverrideLock.withLock { $0 } }
+        set { languageOverrideLock.withLock { $0 = newValue } }
+    }
 
     /// Resolves the resource root whether running from an `.app` bundle or SwiftPM (`swift test`).
     static var rootBundle: Bundle {

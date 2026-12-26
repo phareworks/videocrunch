@@ -353,7 +353,7 @@ struct CompletedStep: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             if availableFilters.count > 2 {
-                                Picker(L("completed.filter.all"), selection: $filter) {
+                                Picker(L("completed.filter.label"), selection: $filter) {
                                     ForEach(availableFilters, id: \.self) { f in
                                         Text(f.title).tag(f)
                                     }
@@ -365,7 +365,7 @@ struct CompletedStep: View {
                         }
 
                         VStack(spacing: 0) {
-                            ForEach(Array(filtered.enumerated()), id: \.offset) { index, r in
+                            ForEach(Array(filtered.enumerated()), id: \.element.id) { index, r in
                                 if index > 0 { Divider().padding(.leading, 46) }
                                 ResultRow(
                                     result: r,
@@ -849,8 +849,9 @@ struct CompletedStep: View {
               FileManager.default.fileExists(atPath: source),
               FileManager.default.fileExists(atPath: encoded) else { return nil }
         let offset = vm.lastRunTrim.flatMap { $0.path == source ? $0.start : nil } ?? 0
+        let crop = vm.lastRunCrop.flatMap { $0.path == source ? $0.crop : nil }
         return Comparison(source: URL(fileURLWithPath: source), encoded: URL(fileURLWithPath: encoded),
-                          offset: offset)
+                          offset: offset, crop: crop)
     }
 
     private var mergedFileSizeText: String {
@@ -887,6 +888,14 @@ private extension View {
 struct AnimatedImage: NSViewRepresentable {
     let url: URL
 
+    final class Coordinator {
+        var loadedURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSImageView {
         let view = NSImageView()
         view.animates = true
@@ -894,8 +903,14 @@ struct AnimatedImage: NSViewRepresentable {
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         view.image = NSImage(contentsOf: url)
+        context.coordinator.loadedURL = url
         return view
     }
 
-    func updateNSView(_ view: NSImageView, context: Context) {}
+    func updateNSView(_ view: NSImageView, context: Context) {
+        if context.coordinator.loadedURL != url {
+            view.image = NSImage(contentsOf: url)
+            context.coordinator.loadedURL = url
+        }
+    }
 }

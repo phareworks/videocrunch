@@ -139,6 +139,7 @@ struct KeyboardShortcutsView: View {
                         ShortcutItem(keys: "⇧ ← / ⇧ →", title: L("shortcuts.second_step")),
                         ShortcutItem(keys: "I", title: L("shortcuts.set_in")),
                         ShortcutItem(keys: "O", title: L("shortcuts.set_out")),
+                        ShortcutItem(keys: "C", title: L("shortcuts.toggle_crop")),
                     ]
                 )
 

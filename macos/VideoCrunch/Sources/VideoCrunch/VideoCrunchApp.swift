@@ -150,22 +150,68 @@ private struct VideoCrunchCommands: Commands {
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let viewModel = WizardViewModel(defaults: .standard)
 
+    /// Flags emitted by AppKit/macOS that take one following value argument.
+    private nonisolated static let knownValueFlags: Set<String> = [
+        "-NSRequiresAquaSystemAppearance",
+        "-AppleLanguages",
+        "-AppleLocale",
+        "-AppleTextDirection",
+        "-NSAccentColorName",
+        "-NSConstraintBasedLayoutVisualizeMutuallyExclusiveConstraints",
+        "-NSDebugEnabled",
+        "-NSDocumentRevisionsDebugMode",
+        "-NSDoubleLocalizedStrings",
+        "-NSPersistentUIShowQuietSafeQuitStatus",
+        "-NSShowNonLocalizedStrings",
+    ]
+
+    /// Extracts file/folder paths from CLI arguments, checking filesystem existence
+    /// first, honoring `--` as end-of-options, and consuming values only for known
+    /// AppKit flags (`-NS*` / `-Apple*`).
+    nonisolated static func parseCLIFilePaths(
+        _ arguments: [String],
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> [String] {
+        var paths: [String] = []
+        var endOfOptions = false
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            index += 1
+            if endOfOptions {
+                paths.append(argument)
+                continue
+            }
+            if argument == "--" {
+                endOfOptions = true
+                continue
+            }
+            if !argument.isEmpty && fileExists(argument) {
+                paths.append(argument)
+                continue
+            }
+            if argument.hasPrefix("-") {
+                let takesValue = knownValueFlags.contains(argument)
+                    || argument.hasPrefix("-NS")
+                    || argument.hasPrefix("-Apple")
+                if takesValue, index < arguments.count {
+                    let next = arguments[index]
+                    if !next.hasPrefix("-") && (next.isEmpty || !fileExists(next)) {
+                        index += 1
+                    }
+                }
+                continue
+            }
+            paths.append(argument)
+        }
+        return paths
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Notifier.register(delegate: self)
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // Started with paths as arguments (a terminal, the binary directly).
-        // "-Key value" pairs are AppKit defaults (e.g. -NSRequiresAquaSystemAppearance
-        // YES), not files: the flag and its value are both skipped.
-        var paths: [String] = []
-        var arguments = CommandLine.arguments.dropFirst().makeIterator()
-        while let argument = arguments.next() {
-            if argument.hasPrefix("-") {
-                _ = arguments.next()
-            } else {
-                paths.append(argument)
-            }
-        }
+        let paths = Self.parseCLIFilePaths(Array(CommandLine.arguments.dropFirst()))
         if !paths.isEmpty {
             viewModel.open(paths.map { URL(fileURLWithPath: $0) })
         }
@@ -191,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let quitButton = alert.addButton(withTitle: L("quit.cancel_and_quit"))
         quitButton.hasDestructiveAction = true
         if alert.runModal() == .alertSecondButtonReturn {
-            viewModel.cancelEncoding()
+            viewModel.terminateForQuit(graceSeconds: 1.5)
             return .terminateNow
         }
         return .terminateCancel
@@ -205,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        viewModel.cleanupForTermination()
         viewModel.sandboxAccess.stopAllAccess()
     }
 
@@ -214,12 +261,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                                             didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let reveal = response.actionIdentifier == Notifier.revealAction
+        nonisolated(unsafe) let finish = completionHandler
         Task { @MainActor in
             NSApp.activate(ignoringOtherApps: true)
             if reveal {
                 self.viewModel.revealCurrentInFinder()
             }
-            completionHandler()
+            finish()
         }
     }
 }

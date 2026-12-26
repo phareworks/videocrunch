@@ -214,7 +214,7 @@ struct SelectionStep: View {
             VStack(alignment: .leading, spacing: 10) {
                 if vm.candidates.count > 1 {
                     HStack(spacing: 10) {
-                        Picker(L("selection.filter.all"), selection: $filter) {
+                        Picker(L("selection.filter.label"), selection: $filter) {
                             ForEach(availableFilters, id: \.self) { f in
                                 Text(f.title).tag(f)
                             }

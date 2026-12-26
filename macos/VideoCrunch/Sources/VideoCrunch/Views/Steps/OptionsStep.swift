@@ -26,7 +26,11 @@ struct OptionsStep: View {
             HStack(alignment: .top, spacing: 20) {
                 if let target = vm.trimTarget, let duration = target.duration_sec {
                     TrimEditor(url: URL(fileURLWithPath: target.file_path), duration: duration,
-                               start: $vm.trimStart, end: $vm.trimEnd)
+                               videoWidth: target.width, videoHeight: target.height,
+                               canCrop: vm.canCropCurrentTarget,
+                               start: $vm.trimStart, end: $vm.trimEnd,
+                               cropRect: $vm.cropRect, cropAspect: $vm.cropAspect,
+                               isCropping: $vm.isCropping)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .layoutPriority(1)
                     ScrollView {
@@ -196,6 +200,12 @@ struct OptionsStep: View {
                     Text(L("options.trim.bullets"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if !vm.cropRect.isFullFrame {
+                        Label(L("options.trim.crop_ignored"), systemImage: "crop")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -487,7 +497,7 @@ struct OptionsStep: View {
                     .help(L("options.goal.help"))
 
                     if vm.isSizeLimitMode {
-                        Picker("Limit", selection: $vm.sizeLimitMB) {
+                        Picker(L("options.goal.size_limit"), selection: $vm.sizeLimitMB) {
                             ForEach(WizardViewModel.sizePresets, id: \.self) { mb in
                                 Text(L("options.size_limit_fmt", mb))
                                     .tag(mb)
@@ -499,7 +509,7 @@ struct OptionsStep: View {
                         .frame(maxWidth: .infinity)
                         .help(L("options.size_limit_help"))
                     } else {
-                        Picker("Balance", selection: $vm.qualityBalance) {
+                        Picker(L("options.balance.label"), selection: $vm.qualityBalance) {
                             Text(QualityBalance.high.label).tag(QualityBalance.high)
                             Text(QualityBalance.balanced.label).tag(QualityBalance.balanced)
                             Text(QualityBalance.compact.label).tag(QualityBalance.compact)
@@ -652,21 +662,25 @@ struct OptionsStep: View {
                         icon: "rectangle.compress.vertical",
                         tint: .teal,
                         title: L("options.cropbars.title"),
-                        subtitle: L("options.cropbars.sub")
+                        subtitle: vm.isCropped ? L("options.cropbars.sub_manual") : L("options.cropbars.sub")
                     ) {
                         Toggle("", isOn: $vm.cropBars)
                             .toggleStyle(.switch)
                             .labelsHidden()
+                            .disabled(vm.isCropped)
                     }
                     // Under a size the original always stays: the small copy is for sending.
                     if vm.sizeLimitMB == 0 {
+                        let keepsOriginal = vm.isTrimmed || vm.isCropped
                         Divider().padding(.leading, 50)
                         SettingRow(
                             icon: "trash.fill",
-                            tint: vm.moveToTrash && !vm.isTrimmed ? .red : .gray,
+                            tint: vm.moveToTrash && !keepsOriginal ? .red : .gray,
                             title: L("options.trash.title"),
                             subtitle: vm.isTrimmed
                                 ? L("options.trash.sub_trim")
+                                : vm.isCropped
+                                ? L("options.trash.sub_crop")
                                 : vm.moveToTrash
                                 ? L("options.trash.sub_on")
                                 : L("options.trash.sub_off")
@@ -674,7 +688,7 @@ struct OptionsStep: View {
                             Toggle("", isOn: $vm.moveToTrash)
                                 .toggleStyle(.switch)
                                 .labelsHidden()
-                                .disabled(vm.isTrimmed)
+                                .disabled(keepsOriginal)
                         }
                     }
                 }
@@ -772,7 +786,7 @@ struct OptionsStep: View {
             : L("options.batch.selected_title_fmt", items.count)
 
         return OptionSection(title: sectionTitle) {
-            VStack(spacing: 8) {
+            LazyVStack(spacing: 8) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, c in
                     batchCandidateCard(index: index, candidate: c)
                 }

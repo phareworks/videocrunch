@@ -1,4 +1,5 @@
 import AppKit
+import os
 import UserNotifications
 
 /// Progress on the Dock icon while an encode runs, so a glance is enough.
@@ -32,11 +33,12 @@ enum DockProgress {
     }
 }
 
+@MainActor
 final class DockProgressView: NSView {
     var fraction: Double = 0
 
     override func draw(_ dirtyRect: NSRect) {
-        NSApp.applicationIconImage.draw(in: bounds)
+        NSApp.applicationIconImage?.draw(in: bounds)
         // Inside the icon's tile (the icon grid leaves a ~10 % margin), white on
         // a dark track so it reads on the blue tile at Dock size.
         let track = NSRect(x: bounds.width * 0.2, y: bounds.height * 0.17,
@@ -55,7 +57,12 @@ final class DockProgressView: NSView {
 enum Notifier {
     static let category = "videocrunch.done"
     static let revealAction = "reveal"
-    static var isEnabled = true
+    private static let enabledLock = OSAllocatedUnfairLock(initialState: true)
+
+    static var isEnabled: Bool {
+        get { enabledLock.withLock { $0 } }
+        set { enabledLock.withLock { $0 = newValue } }
+    }
 
     static func register(delegate: UNUserNotificationCenterDelegate) {
         let center = UNUserNotificationCenter.current()
@@ -67,19 +74,12 @@ enum Notifier {
     }
 
     /// Only when the app is in the background: in front, the Fertig page
-    /// already says it. Falls back to AppleScript when notifications are not
-    /// allowed for the app.
+    /// already says it.
     @MainActor
     static func notify(title: String, body: String) {
         guard isEnabled, !NSApp.isActive else { return }
         let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else {
-                if !AppRuntime.isSandboxed {
-                    scriptNotification(title: title, body: body)
-                }
-                return
-            }
+        let deliver: @Sendable () -> Void = {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
@@ -87,22 +87,24 @@ enum Notifier {
             content.categoryIdentifier = category
             UNUserNotificationCenter.current().add(
                 UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-            ) { error in
-                if error != nil, !AppRuntime.isSandboxed {
-                    scriptNotification(title: title, body: body)
+            ) { _ in }
+        }
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                deliver()
+            case .notDetermined:
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { deliver() }
                 }
+            case .denied:
+                break
+            @unknown default:
+                break
             }
         }
     }
 
-    private static func scriptNotification(title: String, body: String) {
-        let quote = { (text: String) in text.replacingOccurrences(of: "\"", with: "'") }
-        let script = "display notification \"\(quote(body))\" with title \"\(quote(title))\" sound name \"Glass\""
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
-        try? proc.run()
-    }
 }
 
 /// "ca. 3 Min", "unter 1 Min", "ca. 1 Std 10 Min".
