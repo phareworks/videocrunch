@@ -19,7 +19,14 @@ if [[ ! -x "$REPO_ROOT/macos/Vendor/python-standalone/bin/python3" ]]; then
   exit 1
 fi
 
-TEAM_ID="${MAS_TEAM_ID:-$(awk -F': *' '/DEVELOPMENT_TEAM:/ {print $2; exit}' "$XCODE_DIR/project.yml" | tr -d '[:space:]')}"
+for tool in xcodegen xcodebuild codesign pkgutil ditto security python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "ERROR: Required tool '$tool' not found on PATH." >&2
+    exit 1
+  fi
+done
+
+TEAM_ID="${MAS_TEAM_ID:-$(awk -F': *' '/DEVELOPMENT_TEAM:/ {print $2; exit}' "$XCODE_DIR/project.yml" | tr -d "[:space:]\"'")}"
 if [[ -z "$TEAM_ID" ]]; then
   echo "ERROR: Could not determine DEVELOPMENT_TEAM from project.yml. Set MAS_TEAM_ID explicitly." >&2
   exit 1
@@ -65,7 +72,8 @@ if [[ ! -d "$ARCHIVE_APP" ]]; then
 fi
 
 echo "3/6 Embedding Python, Engine, LGPL FFmpeg & signing inside-out with Apple Distribution (--timestamp)..."
-MAS_SIGN_IDENTITY="$APP_SIGN_ID" \
+MAS_REQUIRE_VENDOR=1 \
+  MAS_SIGN_IDENTITY="$APP_SIGN_ID" \
   MAS_CODESIGN_TIMESTAMP=1 \
   SKIP_OUTER_RESIGN=0 \
   bash "$SCRIPT_DIR/embed_mas_payload.sh" "$ARCHIVE_APP"
@@ -100,8 +108,15 @@ if [[ -z "$EXPORTED_PKG" || ! -f "$EXPORTED_PKG" ]]; then
   exit 1
 fi
 
-echo "5/6 Verifying exported .pkg payload signatures, entitlements, and provisioning profile..."
 VERIFY_DIR="$BUILD_ROOT/verify-pkg"
+VERIFY_FINAL="$BUILD_ROOT/verify-final"
+MERGED_APP_ENT="$BUILD_ROOT/repack-app.entitlements"
+cleanup_temp() {
+  rm -rf "$VERIFY_DIR" "$VERIFY_FINAL" "$MERGED_APP_ENT"
+}
+trap cleanup_temp EXIT
+
+echo "5/6 Verifying exported .pkg payload signatures, entitlements, and provisioning profile..."
 rm -rf "$VERIFY_DIR"
 pkgutil --expand-full "$EXPORTED_PKG" "$VERIFY_DIR"
 
@@ -141,7 +156,7 @@ for helper in ffmpeg ffprobe python3; do
 done
 
 if [[ "$NEEDS_REPACK" -eq 1 ]]; then
-  echo "Re-signing exported bundle inside-out while preserving embedded.provisionprofile..."
+  echo "Re-signing exported bundle inside-out while preserving embedded.provisionprofile and signing entitlements..."
   find "$PKG_APP/Contents/Frameworks" -maxdepth 1 -type f -name "*.dylib" -print0 | while IFS= read -r -d '' dylib; do
     chmod u+w "$dylib" || true
     codesign --force --options runtime --timestamp --sign "$APP_SIGN_ID" "$dylib"
@@ -151,7 +166,33 @@ if [[ "$NEEDS_REPACK" -eq 1 ]]; then
     chmod u+w "$HP" || true
     codesign --force --options runtime --timestamp --entitlements "$XCODE_DIR/VideoCrunchHelper.entitlements" --sign "$APP_SIGN_ID" "$HP"
   done
-  codesign --force --options runtime --timestamp --entitlements "$XCODE_DIR/VideoCrunch.entitlements" --sign "$APP_SIGN_ID" "$PKG_APP"
+
+  EXISTING_ENT_XML="$(codesign -d --entitlements - --xml "$PKG_APP" 2>/dev/null || true)"
+  EXISTING_ENT_XML="$EXISTING_ENT_XML" python3 - "$XCODE_DIR/VideoCrunch.entitlements" "$MERGED_APP_ENT" <<'PY'
+import os, plistlib, sys
+
+base_path, out_path = sys.argv[1], sys.argv[2]
+with open(base_path, "rb") as f:
+    merged = plistlib.load(f)
+
+raw_xml = os.environ.get("EXISTING_ENT_XML", "").strip()
+existing = {}
+if raw_xml:
+    start = raw_xml.find("<?xml")
+    if start >= 0:
+        existing = plistlib.loads(raw_xml[start:].encode("utf-8"))
+
+for key in ("com.apple.application-identifier", "com.apple.developer.team-identifier"):
+    if key in existing:
+        merged[key] = existing[key]
+    else:
+        print(f"WARNING: Exported app entitlements did not contain {key}", file=sys.stderr)
+
+with open(out_path, "wb") as f:
+    plistlib.dump(merged, f)
+PY
+
+  codesign --force --options runtime --timestamp --entitlements "$MERGED_APP_ENT" --sign "$APP_SIGN_ID" "$PKG_APP"
   xcrun productbuild \
     --component "$PKG_APP" /Applications \
     --sign "$INSTALLER_SIGN_ID" \
@@ -160,14 +201,8 @@ else
   cp "$EXPORTED_PKG" "$OUT_PKG"
 fi
 
-# Keep xcarchive aligned with the MAS-provisioned bundle so Xcode Organizer also has the valid copy
-cp "$PKG_APP/Contents/embedded.provisionprofile" "$ARCHIVE_APP/Contents/embedded.provisionprofile"
-MAS_SIGN_IDENTITY="$APP_SIGN_ID" MAS_CODESIGN_TIMESTAMP=1 SKIP_OUTER_RESIGN=0 \
-  bash "$SCRIPT_DIR/embed_mas_payload.sh" "$ARCHIVE_APP" >/dev/null
-
 echo "6/6 Final strict verification of MAS package..."
 pkgutil --check-signature "$OUT_PKG"
-VERIFY_FINAL="$BUILD_ROOT/verify-final"
 rm -rf "$VERIFY_FINAL"
 pkgutil --expand-full "$OUT_PKG" "$VERIFY_FINAL"
 FINAL_APP="$(find "$VERIFY_FINAL" -name "VideoCrunch.app" -type d | head -n 1)"
@@ -176,7 +211,6 @@ for helper in ffmpeg ffprobe python3; do
   codesign -d --entitlements :- "$FINAL_APP/Contents/Helpers/$helper" 2>/dev/null | grep -q "com.apple.security.inherit"
 done
 test -f "$FINAL_APP/Contents/embedded.provisionprofile"
-rm -rf "$VERIFY_DIR" "$VERIFY_FINAL"
 
 echo ""
 echo "✅ Ready for App Store Connect!"

@@ -15,6 +15,11 @@ DAV1D_URL="https://code.videolan.org/videolan/dav1d/-/archive/${DAV1D_VER}/dav1d
 SVT_URL="https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v${SVT_AV1_VER}/SVT-AV1-v${SVT_AV1_VER}.tar.bz2"
 FFMPEG_URL="https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz"
 
+# Optional pinned/env SHA-256 digests (leave empty until verified from an official sidecar).
+DAV1D_SHA256="${DAV1D_SHA256:-}"
+SVT_AV1_SHA256="${SVT_AV1_SHA256:-}"
+FFMPEG_SHA256="${FFMPEG_SHA256:-}"
+
 export MACOSX_DEPLOYMENT_TARGET="14.0"
 export SDKROOT="$(xcrun --show-sdk-path)"
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -23,8 +28,25 @@ export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 
 NCPU="$(sysctl -n hw.ncpu)"
 
+cleanup() {
+  rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
 rm -rf "$PREFIX" "$WORKDIR"
 mkdir -p "$PREFIX/LICENSES" "$WORKDIR/src"
+
+verify_sha256() {
+  local file="$1"
+  local expected="$2"
+  local env_name="$3"
+  if [[ -z "$expected" ]]; then
+    echo "WARNING: No SHA-256 digest set for $(basename "$file"). Set ${env_name} to enforce checksum verification." >&2
+    return 0
+  fi
+  echo "Verifying SHA-256 for $(basename "$file")..."
+  printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c -
+}
 
 download() {
   local url="$1"
@@ -109,6 +131,7 @@ PY
 
 # 1. dav1d (BSD-2-Clause)
 download "$DAV1D_URL" "$WORKDIR/dav1d.tar.bz2"
+verify_sha256 "$WORKDIR/dav1d.tar.bz2" "$DAV1D_SHA256" "DAV1D_SHA256"
 tar -xjf "$WORKDIR/dav1d.tar.bz2" -C "$WORKDIR/src"
 DAV1D_SRC="$WORKDIR/src/dav1d-${DAV1D_VER}"
 meson setup "$WORKDIR/build-dav1d" "$DAV1D_SRC" \
@@ -127,6 +150,7 @@ cp "$DAV1D_SRC/COPYING" "$PREFIX/LICENSES/dav1d-BSD-2-Clause.txt"
 
 # 2. SVT-AV1 (BSD-3-Clause Clear)
 download "$SVT_URL" "$WORKDIR/svt-av1.tar.bz2"
+verify_sha256 "$WORKDIR/svt-av1.tar.bz2" "$SVT_AV1_SHA256" "SVT_AV1_SHA256"
 tar -xjf "$WORKDIR/svt-av1.tar.bz2" -C "$WORKDIR/src"
 SVT_SRC="$WORKDIR/src/SVT-AV1-v${SVT_AV1_VER}"
 cmake -S "$SVT_SRC" -B "$WORKDIR/build-svt" -G Ninja \
@@ -154,6 +178,7 @@ rewrite_dylibs_and_bins
 
 # 3. FFmpeg (Strictly LGPL v2.1+)
 download "$FFMPEG_URL" "$WORKDIR/ffmpeg.tar.xz"
+verify_sha256 "$WORKDIR/ffmpeg.tar.xz" "$FFMPEG_SHA256" "FFMPEG_SHA256"
 tar -xJf "$WORKDIR/ffmpeg.tar.xz" -C "$WORKDIR/src"
 FFMPEG_SRC="$WORKDIR/src/ffmpeg-${FFMPEG_VER}"
 mkdir -p "$WORKDIR/build-ffmpeg"

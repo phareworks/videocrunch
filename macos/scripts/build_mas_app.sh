@@ -20,6 +20,13 @@ else
   fi
 fi
 
+for tool in xcodegen xcodebuild codesign security; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "ERROR: Required tool '$tool' not found on PATH." >&2
+    exit 1
+  fi
+done
+
 if [[ ! -x "$REPO_ROOT/macos/Vendor/ffmpeg-lgpl/bin/ffmpeg" ]]; then
   echo "ERROR: Missing LGPL FFmpeg vendor build. Run macos/scripts/build_lgpl_ffmpeg.sh first." >&2
   exit 1
@@ -28,6 +35,11 @@ if [[ ! -x "$REPO_ROOT/macos/Vendor/python-standalone/bin/python3" ]]; then
   echo "ERROR: Missing standalone Python runtime. Run macos/scripts/prepare_mas_runtime.sh first." >&2
   exit 1
 fi
+
+cleanup() {
+  rm -rf "$STAGE_DIR"
+}
+trap cleanup EXIT
 
 echo "1/4 Generating Xcode project..."
 (cd "$XCODE_DIR" && xcodegen generate)
@@ -49,7 +61,7 @@ xcodebuild \
 cp -R "$STAGE_DIR/VideoCrunch.app" "$OUT_APP"
 
 echo "3/4 Embedding Engine, LGPL FFmpeg, Python runtime, Licenses & signing inside-out..."
-MAS_SIGN_IDENTITY="$SIGN_ID" SKIP_OUTER_RESIGN=0 \
+MAS_REQUIRE_VENDOR=1 MAS_SIGN_IDENTITY="$SIGN_ID" SKIP_OUTER_RESIGN=0 \
   bash "$SCRIPT_DIR/embed_mas_payload.sh" "$OUT_APP"
 
 echo "4/4 Strict deep signature verification..."

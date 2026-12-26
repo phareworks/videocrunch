@@ -23,13 +23,41 @@ from pathlib import Path
 
 BASE_URL = "https://api.appstoreconnect.apple.com/v1"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_YML_PATH = REPO_ROOT / "macos" / "VideoCrunch" / "project.yml"
 DEFAULT_BUNDLE_ID = "io.github.ralksta.videocrunch"
-DEFAULT_VERSION = "1.0"
-DEFAULT_BUILD = "1"
+
+
+def _read_project_yml_setting(key: str, default: str) -> str:
+    if not PROJECT_YML_PATH.is_file():
+        return default
+    pattern = re.compile(rf"^\s*{re.escape(key)}:\s*['\"]?([^'\"\s#]+)['\"]?", re.MULTILINE)
+    match = pattern.search(PROJECT_YML_PATH.read_text(encoding="utf-8"))
+    return match.group(1) if match else default
+
+
+DEFAULT_VERSION = _read_project_yml_setting("MARKETING_VERSION", "1.0")
+DEFAULT_BUILD = _read_project_yml_setting("CURRENT_PROJECT_VERSION", "2")
 DEFAULT_METADATA_PATH = REPO_ROOT / "macos" / "appstore" / "APP-STORE-METADATA.md"
 DEFAULT_EULA_PATH = REPO_ROOT / "macos" / "legal" / "AppStore-Custom-EULA.local.txt"
 DEFAULT_SCREENSHOTS_DIR = REPO_ROOT / "macos" / "appstore" / "screenshots"
 DEFAULT_CONFIG_PATH = Path.home() / ".appstoreconnect" / "asc_config.json"
+
+JWT_TTL_SEC = 900
+JWT_REFRESH_MARGIN_SEC = 60
+MAX_HTTP_RETRIES = 4
+SCREENSHOT_POLL_ATTEMPTS = 30
+SCREENSHOT_POLL_INTERVAL_SEC = 2
+
+
+class ASCAPIError(RuntimeError):
+    """Structured error raised for non-2xx App Store Connect API responses."""
+
+    def __init__(self, status_code: int, method: str, url: str, body: str):
+        self.status_code = status_code
+        self.method = method
+        self.url = url
+        self.body = body
+        super().__init__(f"ASC API {method} {url} -> HTTP {status_code}:\n{body}")
 
 
 def _b64url(data: bytes) -> str:
@@ -157,13 +185,30 @@ def load_custom_eula(eula_path: Path) -> str:
     return text
 
 
+def _parse_retry_after(header_value: str | None, attempt: int) -> float:
+    if header_value:
+        try:
+            return max(0.0, min(float(header_value.strip()), 60.0))
+        except ValueError:
+            pass
+    return float(min(2**attempt, 30))
+
+
 class ASCClient:
     def __init__(self, key_id: str, issuer_id: str, p8_path: Path, dry_run: bool = False):
         self.key_id = key_id
         self.issuer_id = issuer_id
         self.p8_path = p8_path
         self.dry_run = dry_run
-        self._token = generate_asc_jwt(key_id, issuer_id, p8_path)
+        self._token: str | None = None
+        self._token_exp: float = 0.0
+
+    def _get_token(self) -> str:
+        now = time.time()
+        if self._token is None or now >= self._token_exp - JWT_REFRESH_MARGIN_SEC:
+            self._token = generate_asc_jwt(self.key_id, self.issuer_id, self.p8_path, ttl_sec=JWT_TTL_SEC)
+            self._token_exp = now + JWT_TTL_SEC
+        return self._token
 
     def request(self, method: str, path_or_url: str, payload: dict | None = None) -> dict:
         url = path_or_url if path_or_url.startswith("http") else f"{BASE_URL}{path_or_url}"
@@ -172,31 +217,71 @@ class ASCClient:
             return {"data": {"id": f"dry-{int(time.time())}", "attributes": {}}}
 
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "Accept": "application/json",
-        }
-        if body is not None:
-            headers["Content-Type"] = "application/json"
+        for attempt in range(MAX_HTTP_RETRIES + 1):
+            headers = {
+                "Authorization": f"Bearer {self._get_token()}",
+                "Accept": "application/json",
+            }
+            if body is not None:
+                headers["Content-Type"] = "application/json"
 
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read()
-                return json.loads(raw.decode("utf-8")) if raw else {}
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            raise RuntimeError(f"ASC API {method} {url} -> HTTP {e.code}:\n{err_body}") from None
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = resp.read()
+                    return json.loads(raw.decode("utf-8")) if raw else {}
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="ignore")
+                if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_RETRIES:
+                    delay = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None, attempt)
+                    print(f"  NOTE: HTTP {e.code} on {method} {url} — retrying in {delay:.1f}s ({attempt + 1}/{MAX_HTTP_RETRIES})")
+                    time.sleep(delay)
+                    continue
+                raise ASCAPIError(e.code, method, url, err_body) from None
+        raise RuntimeError(f"Exhausted retries for {method} {url}")
+
+    def get_all(self, path_or_url: str) -> list[dict]:
+        items: list[dict] = []
+        next_url: str | None = path_or_url
+        while next_url:
+            page = self.request("GET", next_url)
+            data = page.get("data") or []
+            items.extend(data)
+            next_url = (page.get("links") or {}).get("next")
+        return items
 
     def upload_part(self, method: str, url: str, headers_list: list[dict], chunk: bytes) -> None:
         if self.dry_run:
             print(f"  [DRY-RUN] {method} {url} ({len(chunk)} bytes)")
             return
         headers = {h["name"]: h["value"] for h in headers_list}
-        req = urllib.request.Request(url, data=chunk, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            if resp.status not in (200, 201, 204):
-                raise RuntimeError(f"Asset upload chunk failed: HTTP {resp.status}")
+        for attempt in range(MAX_HTTP_RETRIES + 1):
+            req = urllib.request.Request(url, data=chunk, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    if resp.status not in (200, 201, 204):
+                        raise ASCAPIError(resp.status, method, url, f"Asset upload chunk failed: HTTP {resp.status}")
+                    return
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="ignore")
+                if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_RETRIES:
+                    delay = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None, attempt)
+                    print(f"  NOTE: HTTP {e.code} uploading chunk — retrying in {delay:.1f}s ({attempt + 1}/{MAX_HTTP_RETRIES})")
+                    time.sleep(delay)
+                    continue
+                raise ASCAPIError(e.code, method, url, err_body) from None
+
+
+def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict:
+    if not config_path.is_file():
+        return {}
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise SystemExit(f"Expected JSON object in {config_path}, got {type(data).__name__}")
+    return data
 
 
 def find_p8_path(key_id: str, explicit_p8: str | None) -> Path:
@@ -217,11 +302,7 @@ def find_p8_path(key_id: str, explicit_p8: str | None) -> Path:
     raise FileNotFoundError(f"Could not find AuthKey_{key_id}.p8 in standard directories")
 
 
-def resolve_credentials(args: argparse.Namespace) -> tuple[str, str, Path]:
-    cfg = {}
-    if DEFAULT_CONFIG_PATH.is_file():
-        cfg = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
-
+def resolve_credentials(args: argparse.Namespace, cfg: dict) -> tuple[str, str, Path]:
     key_id = args.api_key or os.environ.get("ASC_KEY_ID") or cfg.get("key_id")
     issuer_id = args.api_issuer or os.environ.get("ASC_ISSUER_ID") or cfg.get("issuer_id")
     p8_arg = args.p8 or os.environ.get("ASC_P8_PATH") or cfg.get("p8_path")
@@ -241,7 +322,7 @@ def sync_app_info_localizations(
     parsed: dict[str, dict[str, str]],
     locales: tuple[str, ...],
 ) -> str:
-    app_infos = client.request("GET", f"/apps/{app_id}/appInfos?limit=10")["data"]
+    app_infos = client.get_all(f"/apps/{app_id}/appInfos?limit=10")
     if not app_infos:
         raise RuntimeError("No appInfos found for app")
     editable_states = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "WAITING_FOR_REVIEW", "IN_REVIEW"}
@@ -249,7 +330,7 @@ def sync_app_info_localizations(
     info_id = info["id"]
     print(f"Using appInfo {info_id} (state={info['attributes'].get('appStoreState')})")
 
-    existing = client.request("GET", f"/appInfos/{info_id}/appInfoLocalizations?limit=50")["data"]
+    existing = client.get_all(f"/appInfos/{info_id}/appInfoLocalizations?limit=50")
     by_locale = {loc["attributes"]["locale"]: loc for loc in existing}
 
     for locale in locales:
@@ -316,7 +397,7 @@ def sync_version_copyright(client: ASCClient, version_id: str, copyright_text: s
 
 
 def find_target_version(client: ASCClient, app_id: str, version_str: str) -> dict:
-    versions = client.request("GET", f"/apps/{app_id}/appStoreVersions?filter[platform]=MAC_OS&limit=20")["data"]
+    versions = client.get_all(f"/apps/{app_id}/appStoreVersions?filter[platform]=MAC_OS&limit=20")
     for v in versions:
         if v["attributes"].get("versionString") == version_str:
             return v
@@ -330,7 +411,7 @@ def sync_version_localizations(
     locales: tuple[str, ...],
     include_whats_new: bool,
 ) -> dict[str, str]:
-    existing = client.request("GET", f"/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=50")["data"]
+    existing = client.get_all(f"/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=50")
     by_locale = {loc["attributes"]["locale"]: loc for loc in existing}
     ver_loc_ids: dict[str, str] = {}
 
@@ -355,8 +436,8 @@ def sync_version_localizations(
                     f"/appStoreVersionLocalizations/{loc_id}",
                     {"data": {"type": "appStoreVersionLocalizations", "id": loc_id, "attributes": attrs}},
                 )
-            except RuntimeError as exc:
-                if include_whats_new and "whatsNew" in str(exc):
+            except ASCAPIError as exc:
+                if include_whats_new and exc.status_code in (400, 409, 422) and "whatsNew" in str(exc):
                     print("    NOTE: whatsNew not editable on initial release — retrying without whatsNew")
                     attrs.pop("whatsNew", None)
                     client.request(
@@ -394,11 +475,12 @@ def sync_screenshots_for_locale(
     replace_existing: bool,
 ) -> None:
     if not png_paths:
+        print(f"  NOTE: No PNG screenshots found for [{locale}] — skipping without deleting existing assets.")
         return
     if ver_loc_id.startswith("dry-"):
         print(f"  [DRY-RUN] Would upload {len(png_paths)} APP_DESKTOP screenshot(s) for new locale [{locale}]")
         return
-    sets = client.request("GET", f"/appStoreVersionLocalizations/{ver_loc_id}/appScreenshotSets?limit=20")["data"]
+    sets = client.get_all(f"/appStoreVersionLocalizations/{ver_loc_id}/appScreenshotSets?limit=20")
     desktop_set = next((s for s in sets if s["attributes"].get("screenshotDisplayType") == "APP_DESKTOP"), None)
 
     if desktop_set is None:
@@ -422,16 +504,13 @@ def sync_screenshots_for_locale(
         existing_shots = []
     else:
         set_id = desktop_set["id"]
-        existing_shots = client.request("GET", f"/appScreenshotSets/{set_id}/appScreenshots?limit=50")["data"]
+        existing_shots = client.get_all(f"/appScreenshotSets/{set_id}/appScreenshots?limit=50")
 
     if existing_shots and not replace_existing:
         print(f"  Screenshot set [{locale}] already has {len(existing_shots)} item(s); pass --replace-screenshots to overwrite.")
         return
 
-    for old in existing_shots:
-        print(f"  DELETE old screenshot [{locale}] {old['id']} ({old['attributes'].get('fileName')})")
-        client.request("DELETE", f"/appScreenshots/{old['id']}")
-
+    new_shot_ids: list[str] = []
     for png in png_paths:
         raw_bytes = png.read_bytes()
         md5_hex = hashlib.md5(raw_bytes).hexdigest()
@@ -465,24 +544,51 @@ def sync_screenshots_for_locale(
                 }
             },
         )
+        new_shot_ids.append(shot_id)
 
     if not client.dry_run:
-        for _ in range(10):
-            shots = client.request("GET", f"/appScreenshotSets/{set_id}/appScreenshots?limit=50")["data"]
-            states = [s["attributes"].get("assetDeliveryState", {}).get("state") for s in shots]
-            if all(st not in (None, "AWAITING_UPLOAD", "UPLOAD_COMPLETE") for st in states):
+        new_id_set = set(new_shot_ids)
+        ready_states = {"UPLOAD_COMPLETE", "COMPLETE"}
+        new_shots: list[dict] = []
+        for _ in range(SCREENSHOT_POLL_ATTEMPTS):
+            all_shots = client.get_all(f"/appScreenshotSets/{set_id}/appScreenshots?limit=50")
+            new_shots = [s for s in all_shots if s["id"] in new_id_set]
+            states_by_id = {s["id"]: (s["attributes"].get("assetDeliveryState") or {}).get("state") for s in new_shots}
+            failed = [sid for sid, st in states_by_id.items() if st == "FAILED"]
+            if failed:
+                raise RuntimeError(
+                    f"Screenshot upload FAILED for [{locale}] ({failed}); existing screenshots were NOT deleted."
+                )
+            if len(new_shots) == len(new_shot_ids) and all(st == "COMPLETE" for st in states_by_id.values()):
                 break
-            time.sleep(2)
-        summary = [(s["attributes"].get("fileName"), s["attributes"].get("assetDeliveryState", {}).get("state")) for s in shots]
-        print(f"  Screenshots [{locale}] delivery state: {summary}")
+            time.sleep(SCREENSHOT_POLL_INTERVAL_SEC)
+
+        final_states = {s["id"]: (s["attributes"].get("assetDeliveryState") or {}).get("state") for s in new_shots}
+        not_ready = [sid for sid in new_shot_ids if final_states.get(sid) not in ready_states]
+        if not_ready:
+            raise RuntimeError(
+                f"New screenshots for [{locale}] did not reach UPLOAD_COMPLETE/COMPLETE "
+                f"(pending/missing: {not_ready}, states: {final_states}); existing screenshots were NOT deleted."
+            )
+        summary = [(s["attributes"].get("fileName"), final_states.get(s["id"])) for s in new_shots]
+        print(f"  New screenshots [{locale}] delivery state: {summary}")
+
+    if existing_shots and replace_existing:
+        for old in existing_shots:
+            print(f"  DELETE old screenshot [{locale}] {old['id']} ({old['attributes'].get('fileName')})")
+            client.request("DELETE", f"/appScreenshots/{old['id']}")
 
 
-def attach_build(client: ASCClient, app_id: str, version_id: str, build_number: str) -> None:
-    builds = client.request("GET", f"/apps/{app_id}/builds?limit=50")["data"]
+def attach_build(client: ASCClient, app_id: str, version_id: str, version_str: str, build_number: str) -> None:
+    encoded_ver = urllib.parse.quote(version_str)
+    builds = client.get_all(f"/apps/{app_id}/builds?filter[preReleaseVersion.version]={encoded_ver}&limit=50")
     matching = [b for b in builds if b["attributes"].get("version") == build_number]
     valid = [b for b in matching if b["attributes"].get("processingState") == "VALID"]
     if not valid:
-        print(f"  NOTE: No VALID build #{build_number} found yet ({[b['attributes'].get('processingState') for b in builds]})")
+        print(
+            f"  NOTE: No VALID build {version_str} (#{build_number}) found yet "
+            f"({[(b['attributes'].get('version'), b['attributes'].get('processingState')) for b in builds]})"
+        )
         return
     build_id = valid[0]["id"]
     print(f"  PATCH version build -> #{build_number} ({build_id})")
@@ -506,8 +612,11 @@ def sync_review_details(
     try:
         res = client.request("GET", f"/appStoreVersions/{version_id}/appStoreReviewDetail")
         existing = res.get("data")
-    except RuntimeError:
-        existing = None
+    except ASCAPIError as exc:
+        if exc.status_code == 404:
+            existing = None
+        else:
+            raise
 
     ex_attrs = existing.get("attributes", {}) if existing else {}
     attrs: dict[str, object] = {
@@ -560,8 +669,11 @@ def sync_custom_eula(client: ASCClient, app_id: str, eula_text: str) -> None:
     try:
         res = client.request("GET", f"/apps/{app_id}/endUserLicenseAgreement")
         existing = res.get("data")
-    except RuntimeError:
-        existing = None
+    except ASCAPIError as exc:
+        if exc.status_code == 404:
+            existing = None
+        else:
+            raise
 
     if existing and existing.get("id"):
         eid = existing["id"]
@@ -572,7 +684,7 @@ def sync_custom_eula(client: ASCClient, app_id: str, eula_text: str) -> None:
             {"data": {"type": "endUserLicenseAgreements", "id": eid, "attributes": {"agreementText": eula_text}}},
         )
     else:
-        territories = client.request("GET", "/territories?limit=200")["data"]
+        territories = client.get_all("/territories?limit=200")
         t_refs = [{"type": "territories", "id": t["id"]} for t in territories]
         print(f"  POST endUserLicenseAgreements ({len(t_refs)} territories)")
         client.request(
@@ -622,16 +734,16 @@ def main() -> int:
             raise SystemExit(f"Unsupported locale {loc!r}; available: de-DE, en-US, en-GB")
     eula_text = load_custom_eula(DEFAULT_EULA_PATH) if args.sync_eula else None
 
-    cfg = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")) if DEFAULT_CONFIG_PATH.is_file() else {}
+    cfg = load_config(DEFAULT_CONFIG_PATH)
     first_name = args.first_name or os.environ.get("ASC_FIRST_NAME") or cfg.get("first_name")
     last_name = args.last_name or os.environ.get("ASC_LAST_NAME") or cfg.get("last_name")
     phone = args.phone or os.environ.get("ASC_PHONE") or cfg.get("phone")
     copyright_text = args.copyright or os.environ.get("ASC_COPYRIGHT") or cfg.get("copyright")
 
-    key_id, issuer_id, p8_path = resolve_credentials(args)
+    key_id, issuer_id, p8_path = resolve_credentials(args, cfg)
     client = ASCClient(key_id, issuer_id, p8_path, dry_run=args.dry_run)
 
-    apps = client.request("GET", f"/apps?filter[bundleId]={urllib.parse.quote(args.bundle_id)}&limit=5")["data"]
+    apps = client.get_all(f"/apps?filter[bundleId]={urllib.parse.quote(args.bundle_id)}&limit=5")
     if not apps:
         raise SystemExit(f"App {args.bundle_id!r} not found in App Store Connect.")
     app_id = apps[0]["id"]
@@ -655,7 +767,7 @@ def main() -> int:
             sync_screenshots_for_locale(client, ver_loc_ids[loc], loc, pngs, args.replace_screenshots)
 
     if args.attach_build:
-        attach_build(client, app_id, ver_id, args.build)
+        attach_build(client, app_id, ver_id, args.version, args.build)
 
     sync_review_details(client, ver_id, parsed["_review"]["notes"], first_name, last_name, args.contact_email, phone)
 

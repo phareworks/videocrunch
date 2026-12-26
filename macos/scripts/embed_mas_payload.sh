@@ -36,12 +36,16 @@ ENGINE_SCRIPTS=(
   inspect_media.py
   savings.py
   scan.py
+  vc_edits.py
+  vc_fs.py
+  vc_profiles.py
   videocrunch.py
 )
 
 for script in "${ENGINE_SCRIPTS[@]}"; do
   cp "$REPO_ROOT/$script" "$ENGINE_DIR/$script"
 done
+chmod 0644 "$ENGINE_DIR"/*.py
 find "$ENGINE_DIR" -name "__pycache__" -type d -prune -exec rm -rf {} +
 
 # Always embed VideoCrunch's own MIT license and build combined NOTICES.txt
@@ -49,8 +53,25 @@ cp "$REPO_ROOT/LICENSE" "$LICENSES_DIR/VideoCrunch-MIT.txt"
 
 FFMPEG_VENDOR="$VENDOR_DIR/ffmpeg-lgpl"
 PYTHON_VENDOR="$VENDOR_DIR/python-standalone"
+PY_BIN_SRC="$PYTHON_VENDOR/bin/python3.13"
+if [[ ! -x "$PY_BIN_SRC" ]]; then
+  PY_BIN_SRC="$PYTHON_VENDOR/bin/python3"
+fi
 
+if [[ "${MAS_REQUIRE_VENDOR:-0}" == "1" ]]; then
+  if [[ ! -x "$FFMPEG_VENDOR/bin/ffmpeg" || ! -x "$FFMPEG_VENDOR/bin/ffprobe" ]]; then
+    echo "ERROR: MAS_REQUIRE_VENDOR=1 but LGPL FFmpeg/ffprobe missing under $FFMPEG_VENDOR/bin" >&2
+    exit 1
+  fi
+  if [[ ! -x "$PY_BIN_SRC" ]]; then
+    echo "ERROR: MAS_REQUIRE_VENDOR=1 but standalone Python missing under $PYTHON_VENDOR/bin" >&2
+    exit 1
+  fi
+fi
+
+EMBEDDED_FFMPEG=0
 if [[ -x "$FFMPEG_VENDOR/bin/ffmpeg" && -x "$FFMPEG_VENDOR/bin/ffprobe" ]]; then
+  EMBEDDED_FFMPEG=1
   mkdir -p "$HELPERS_DIR" "$FRAMEWORKS_DIR"
   cp "$FFMPEG_VENDOR/bin/ffmpeg" "$HELPERS_DIR/ffmpeg"
   cp "$FFMPEG_VENDOR/bin/ffprobe" "$HELPERS_DIR/ffprobe"
@@ -72,11 +93,9 @@ if [[ -x "$FFMPEG_VENDOR/bin/ffmpeg" && -x "$FFMPEG_VENDOR/bin/ffprobe" ]]; then
   fi
 fi
 
-PY_BIN_SRC="$PYTHON_VENDOR/bin/python3.13"
-if [[ ! -x "$PY_BIN_SRC" ]]; then
-  PY_BIN_SRC="$PYTHON_VENDOR/bin/python3"
-fi
+EMBEDDED_PYTHON=0
 if [[ -x "$PY_BIN_SRC" ]]; then
+  EMBEDDED_PYTHON=1
   mkdir -p "$HELPERS_DIR" "$RESOURCES/Python/lib"
   rm -rf "$HELPERS_DIR/python" "$RESOURCES/Python"
   mkdir -p "$RESOURCES/Python/lib"
@@ -147,53 +166,63 @@ append_notice_file() {
   echo "VideoCrunch Open-Source Software Notices"
   echo "========================================"
   echo ""
-  echo "FFmpeg LGPL v2.1+ Credit & Source Code Offer"
-  echo "--------------------------------------------"
-  echo "This software uses libraries from the FFmpeg project under the LGPLv2.1."
-  echo ""
-  echo "VideoCrunch claims no ownership over FFmpeg, SVT-AV1, dav1d, Python, or"
-  echo "any third-party libraries bundled inside this application. FFmpeg is built"
-  echo "with '--enable-shared --disable-static --disable-gpl --disable-nonfree'"
-  echo "and dynamically linked against separate shared libraries (.dylib) stored"
-  echo "in VideoCrunch.app/Contents/Frameworks/."
-  echo ""
-  echo "Unmodified upstream source archives are used for all bundled media and"
-  echo "runtime libraries:"
-  echo "  - FFmpeg ${FFMPEG_VER} (LGPL v2.1+):"
-  echo "      ${FFMPEG_URL}"
-  echo "  - SVT-AV1 v${SVT_AV1_VER} (BSD-3-Clause Clear + AOM Patent License 1.0):"
-  echo "      ${SVT_URL}"
-  echo "  - dav1d ${DAV1D_VER} (BSD-2-Clause):"
-  echo "      ${DAV1D_URL}"
-  echo "  - Python Runtime ${PY_VER} (PSF-2.0 + permissive C dependencies):"
-  echo "      https://github.com/astral-sh/python-build-standalone/releases/tag/${PY_RELEASE_TAG}"
-  echo ""
+  if [[ "$EMBEDDED_FFMPEG" -eq 1 ]]; then
+    echo "FFmpeg LGPL v2.1+ Credit & Source Code Offer"
+    echo "--------------------------------------------"
+    echo "This software uses libraries from the FFmpeg project under the LGPLv2.1."
+    echo ""
+    echo "VideoCrunch claims no ownership over FFmpeg, SVT-AV1, dav1d, Python, or"
+    echo "any third-party libraries bundled inside this application. FFmpeg is built"
+    echo "with '--enable-shared --disable-static --disable-gpl --disable-nonfree'"
+    echo "and dynamically linked against separate shared libraries (.dylib) stored"
+    echo "in VideoCrunch.app/Contents/Frameworks/."
+    echo ""
+    echo "Unmodified upstream source archives are used for all bundled media libraries:"
+    echo "  - FFmpeg ${FFMPEG_VER} (LGPL v2.1+):"
+    echo "      ${FFMPEG_URL}"
+    echo "  - SVT-AV1 v${SVT_AV1_VER} (BSD-3-Clause Clear + AOM Patent License 1.0):"
+    echo "      ${SVT_URL}"
+    echo "  - dav1d ${DAV1D_VER} (BSD-2-Clause):"
+    echo "      ${DAV1D_URL}"
+    echo ""
+    echo "In accordance with LGPL v2.1 Section 6, nothing restricts you from"
+    echo "modifying the LGPL-licensed FFmpeg libraries for your own use or"
+    echo "performing reverse engineering solely to debug such modifications."
+    echo ""
+  fi
+  if [[ "$EMBEDDED_PYTHON" -eq 1 ]]; then
+    echo "Embedded Python Runtime"
+    echo "-----------------------"
+    echo "  - Python Runtime ${PY_VER} (PSF-2.0 + permissive C dependencies):"
+    echo "      https://github.com/astral-sh/python-build-standalone/releases/tag/${PY_RELEASE_TAG}"
+    echo ""
+  fi
   echo "VideoCrunch source code, exact build script, and mirrored upstream source"
   echo "tarballs:"
   echo "  - Repository:   https://github.com/phareworks/videocrunch"
   echo "  - Build Script: https://github.com/phareworks/videocrunch/blob/main/macos/scripts/build_lgpl_ffmpeg.sh"
   echo "  - Release Assets (upstream source mirror): https://github.com/phareworks/videocrunch/releases"
   echo ""
-  echo "In accordance with LGPL v2.1 Section 6, nothing restricts you from"
-  echo "modifying the LGPL-licensed FFmpeg libraries for your own use or"
-  echo "performing reverse engineering solely to debug such modifications."
-  echo ""
   echo "========================================================================"
   echo "1. VideoCrunch — MIT License (VideoCrunch-MIT.txt)"
   echo "========================================================================"
   cat "$REPO_ROOT/LICENSE"
-  if [[ -f "$LICENSES_DIR/FFMPEG-BUILDCONF.txt" ]]; then
-    echo ""
-    echo "========================================================================"
-    echo "2. FFmpeg — Build Configuration (LGPL v2.1+, FFMPEG-BUILDCONF.txt)"
-    echo "========================================================================"
-    cat "$LICENSES_DIR/FFMPEG-BUILDCONF.txt"
+  if [[ "$EMBEDDED_FFMPEG" -eq 1 ]]; then
+    if [[ -f "$LICENSES_DIR/FFMPEG-BUILDCONF.txt" ]]; then
+      echo ""
+      echo "========================================================================"
+      echo "2. FFmpeg — Build Configuration (LGPL v2.1+, FFMPEG-BUILDCONF.txt)"
+      echo "========================================================================"
+      cat "$LICENSES_DIR/FFMPEG-BUILDCONF.txt"
+    fi
+    append_notice_file "3. FFmpeg — GNU Lesser General Public License v2.1" "FFmpeg-LGPL-v2.1.txt"
+    append_notice_file "4. SVT-AV1 — BSD-3-Clause Clear & Patent License" "SVT-AV1-BSD-3-Clause-Clear.txt"
+    append_notice_file "5. dav1d — BSD-2-Clause License" "dav1d-BSD-2-Clause.txt"
   fi
-  append_notice_file "3. FFmpeg — GNU Lesser General Public License v2.1" "FFmpeg-LGPL-v2.1.txt"
-  append_notice_file "4. SVT-AV1 — BSD-3-Clause Clear & Patent License" "SVT-AV1-BSD-3-Clause-Clear.txt"
-  append_notice_file "5. dav1d — BSD-2-Clause License" "dav1d-BSD-2-Clause.txt"
-  append_notice_file "6. CPython — Python Software Foundation License v2" "Python-PSF-LICENSE.txt"
-  append_notice_file "7. Python Standalone — Third-Party C Library Notices" "Python-ThirdParty-NOTICES.txt"
+  if [[ "$EMBEDDED_PYTHON" -eq 1 ]]; then
+    append_notice_file "6. CPython — Python Software Foundation License v2" "Python-PSF-LICENSE.txt"
+    append_notice_file "7. Python Standalone — Third-Party C Library Notices" "Python-ThirdParty-NOTICES.txt"
+  fi
   for f in "$LICENSES_DIR"/*.txt; do
     [[ -f "$f" ]] || continue
     base="$(basename "$f")"

@@ -3,10 +3,22 @@
 # and the Finder Quick Action into ~/Library/Services/.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(python3 -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$0")"
 MACOS_DIR="$SCRIPT_DIR/macos/VideoCrunch"
 APP_BUNDLE="$MACOS_DIR/VideoCrunch.app"
+PROJECT_YML="$MACOS_DIR/project.yml"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+read_project_setting() {
+    local key="$1" default="$2" val=""
+    if [ -f "$PROJECT_YML" ]; then
+        val="$(awk -F': *' -v k="$key" '$1 ~ "^[[:space:]]*" k "$" {print $2; exit}' "$PROJECT_YML" | tr -d "[:space:]\"'")"
+    fi
+    printf '%s' "${val:-$default}"
+}
+
+MARKETING_VERSION="$(read_project_setting MARKETING_VERSION 1.0)"
+CURRENT_PROJECT_VERSION="$(read_project_setting CURRENT_PROJECT_VERSION 1)"
 
 # Bundle identifier. VIDEOCRUNCH_BUNDLE_ID gives a test build its own, so it
 # never shares windows, settings or saved state with the installed app.
@@ -19,7 +31,7 @@ if [ -z "${VIDEOCRUNCH_INSTALL_DIR:-}" ] && [ ! -w "$INSTALL_DIR" ]; then
 fi
 INSTALLED_APP="$INSTALL_DIR/VideoCrunch.app"
 
-if pgrep -f "$INSTALLED_APP/Contents/MacOS/VideoCrunch" >/dev/null; then
+if pgrep -fx "$INSTALLED_APP/Contents/MacOS/VideoCrunch" >/dev/null; then
     echo "⚠️  VideoCrunch läuft gerade. Bitte erst beenden (ein laufender Encode würde"
     echo "   sonst abgebrochen) und das Skript dann noch einmal starten."
     exit 1
@@ -56,86 +68,72 @@ if [ -f "$MACOS_DIR/AppIcon.icns" ]; then
     cp "$MACOS_DIR/AppIcon.icns" "$MACOS_DIR/VideoCrunch.app/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$MACOS_DIR/VideoCrunch.app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>VideoCrunch</string>
-    <key>CFBundleIdentifier</key>
-    <string>$BUNDLE_ID</string>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleLocalizations</key>
-    <array>
-        <string>en</string>
-        <string>en-GB</string>
-        <string>de</string>
-        <string>fr</string>
-        <string>es</string>
-        <string>it</string>
-        <string>nl</string>
-        <string>pl</string>
-        <string>pt-PT</string>
-        <string>pt-BR</string>
-        <string>ja</string>
-    </array>
-    <key>CFBundleName</key>
-    <string>VideoCrunch</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>LSApplicationCategoryType</key>
-    <string>public.app-category.video</string>
-    <!-- Videos and folders can be dropped on the Dock icon and opened with
-         "Öffnen mit". Alternate: never becomes the default app for videos. -->
-    <key>CFBundleDocumentTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>Video</string>
-            <key>CFBundleTypeRole</key>
-            <string>Viewer</string>
-            <key>LSHandlerRank</key>
-            <string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array>
-                <string>public.movie</string>
-            </array>
-        </dict>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>Ordner</string>
-            <key>CFBundleTypeRole</key>
-            <string>Viewer</string>
-            <key>LSHandlerRank</key>
-            <string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array>
-                <string>public.folder</string>
-            </array>
-        </dict>
-    </array>
-    <key>VideoCrunchRepoPath</key>
-    <string>$SCRIPT_DIR</string>
-</dict>
-</plist>
-PLIST
+python3 - "$MACOS_DIR/VideoCrunch.app/Contents/Info.plist" "$BUNDLE_ID" "$MARKETING_VERSION" "$CURRENT_PROJECT_VERSION" "$SCRIPT_DIR" <<'PY'
+import plistlib, sys
+
+out_path, bundle_id, short_ver, build_ver, repo_path = sys.argv[1:6]
+plist = {
+    "CFBundleExecutable": "VideoCrunch",
+    "CFBundleIdentifier": bundle_id,
+    "CFBundleDevelopmentRegion": "en",
+    "CFBundleLocalizations": [
+        "en", "en-GB", "de", "fr", "es", "it",
+        "nl", "pl", "pt-PT", "pt-BR", "ja",
+    ],
+    "CFBundleName": "VideoCrunch",
+    "CFBundleIconFile": "AppIcon",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": short_ver,
+    "CFBundleVersion": build_ver,
+    "LSMinimumSystemVersion": "14.0",
+    "NSHighResolutionCapable": True,
+    "LSApplicationCategoryType": "public.app-category.video",
+    # Videos and folders can be dropped on the Dock icon and opened with
+    # "Öffnen mit". Alternate: never becomes the default app for videos.
+    "CFBundleDocumentTypes": [
+        {
+            "CFBundleTypeName": "Video",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": ["public.movie"],
+        },
+        {
+            "CFBundleTypeName": "Ordner",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": ["public.folder"],
+        },
+    ],
+    "VideoCrunchRepoPath": repo_path,
+}
+with open(out_path, "wb") as f:
+    plistlib.dump(plist, f)
+PY
 
 echo "📲 Installiere nach $INSTALLED_APP ..."
 mkdir -p "$INSTALL_DIR"
-rm -rf "${INSTALLED_APP:?}"
-ditto "$APP_BUNDLE" "$INSTALLED_APP"
+STAGE_APP="$INSTALL_DIR/.VideoCrunch.staging.$$.app"
+BACKUP_APP="$INSTALL_DIR/.VideoCrunch.backup.$$.app"
+cleanup_install() {
+    rm -rf "$STAGE_APP"
+}
+trap cleanup_install EXIT
+
+rm -rf "$STAGE_APP" "$BACKUP_APP"
+ditto "$APP_BUNDLE" "$STAGE_APP"
+
+if [ -e "$INSTALLED_APP" ]; then
+    mv "$INSTALLED_APP" "$BACKUP_APP"
+fi
+if mv "$STAGE_APP" "$INSTALLED_APP"; then
+    rm -rf "$BACKUP_APP"
+else
+    if [ -e "$BACKUP_APP" ] && [ ! -e "$INSTALLED_APP" ]; then
+        mv "$BACKUP_APP" "$INSTALLED_APP"
+    fi
+    echo "ERROR: Atomic swap to $INSTALLED_APP failed." >&2
+    exit 1
+fi
 
 # Only the installed copy should show up under "Öffnen mit" and take drops.
 "$LSREGISTER" -u "$APP_BUNDLE" 2>/dev/null || true
@@ -148,98 +146,77 @@ echo "📦 Registriere Finder Quick Action..."
 SERVICE_DIR="$HOME/Library/Services/videocrunch.workflow/Contents"
 mkdir -p "$SERVICE_DIR"
 
-cat > "$SERVICE_DIR/document.wflow" <<WFLOW
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>AMApplicationBuild</key><string>521</string>
-  <key>AMApplicationVersion</key><string>2.10</string>
-  <key>AMDocumentVersion</key><string>2</string>
-  <key>actions</key>
-  <array>
-    <dict>
-      <key>action</key>
-      <dict>
-        <key>AMAccepts</key>
-        <dict>
-          <key>Container</key><string>List</string>
-          <key>Optional</key><false/>
-          <key>Types</key><array><string>com.apple.cocoa.string</string></array>
-        </dict>
-        <key>ActionBundlePath</key>
-        <string>/System/Library/Automator/Run Shell Script.action</string>
-        <key>ActionName</key><string>Run Shell Script</string>
-        <key>ActionParameters</key>
-        <dict>
-          <key>COMMAND_STRING</key>
-          <string>open -a "$INSTALLED_APP" "\$@"</string>
-          <key>inputMethod</key><integer>1</integer>
-          <key>shell</key><string>/bin/bash</string>
-        </dict>
-        <key>BundleIdentifier</key>
-        <string>com.apple.RunShellScript</string>
-        <key>CFBundleVersion</key>
-        <string>2.0.3</string>
-      </dict>
-    </dict>
-  </array>
-  <key>workflowMetaData</key>
-  <dict>
-    <key>applicationBundleID</key><string>com.apple.finder</string>
-    <key>applicationBundleIDsByPath</key>
-    <dict>
-      <key>/System/Library/CoreServices/Finder.app</key><string>com.apple.finder</string>
-    </dict>
-    <key>applicationPath</key><string>/System/Library/CoreServices/Finder.app</string>
-    <key>applicationPaths</key>
-    <array>
-      <string>/System/Library/CoreServices/Finder.app</string>
-    </array>
-    <key>inputTypeIdentifier</key><string>com.apple.Automator.fileSystemObject</string>
-    <key>outputTypeIdentifier</key><string>com.apple.Automator.nothing</string>
-    <key>presentationMode</key><integer>15</integer>
-    <key>processesInput</key><false/>
-    <key>serviceApplicationBundleID</key><string>com.apple.finder</string>
-    <key>serviceApplicationPath</key><string>/System/Library/CoreServices/Finder.app</string>
-    <key>serviceInputTypeIdentifier</key>
-    <string>com.apple.Automator.fileSystemObject</string>
-    <key>serviceOutputTypeIdentifier</key><string>com.apple.Automator.nothing</string>
-    <key>serviceProcessesInput</key><false/>
-    <key>systemImageName</key><string>NSActionTemplate</string>
-    <key>useAutomaticInputType</key><false/>
-    <key>workflowTypeIdentifier</key><string>com.apple.Automator.servicesMenu</string>
-  </dict>
-</dict>
-</plist>
-WFLOW
+python3 - "$SERVICE_DIR/document.wflow" "$SERVICE_DIR/Info.plist" "$INSTALLED_APP" <<'PY'
+import plistlib, shlex, sys
 
-cat > "$SERVICE_DIR/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>NSServices</key>
-  <array>
-    <dict>
-      <key>NSBackgroundColorName</key><string>background</string>
-      <key>NSIconName</key><string>NSActionTemplate</string>
-      <key>NSMenuItem</key><dict><key>default</key><string>VideoCrunch</string></dict>
-      <key>NSMessage</key><string>runWorkflowAsService</string>
-      <key>NSRequiredContext</key>
-      <dict>
-        <key>NSApplicationIdentifier</key><string>com.apple.finder</string>
-      </dict>
-      <key>NSSendFileTypes</key>
-      <array>
-        <string>public.folder</string>
-        <string>public.movie</string>
-      </array>
-    </dict>
-  </array>
-</dict>
-</plist>
-PLIST
+wflow_path, info_path, installed_app = sys.argv[1:4]
+cmd_str = f'open -a {shlex.quote(installed_app)} -- "$@"'
+
+wflow = {
+    "AMApplicationBuild": "521",
+    "AMApplicationVersion": "2.10",
+    "AMDocumentVersion": "2",
+    "actions": [
+        {
+            "action": {
+                "AMAccepts": {
+                    "Container": "List",
+                    "Optional": False,
+                    "Types": ["com.apple.cocoa.string"],
+                },
+                "ActionBundlePath": "/System/Library/Automator/Run Shell Script.action",
+                "ActionName": "Run Shell Script",
+                "ActionParameters": {
+                    "COMMAND_STRING": cmd_str,
+                    "inputMethod": 1,
+                    "shell": "/bin/bash",
+                },
+                "BundleIdentifier": "com.apple.RunShellScript",
+                "CFBundleVersion": "2.0.3",
+            }
+        }
+    ],
+    "workflowMetaData": {
+        "applicationBundleID": "com.apple.finder",
+        "applicationBundleIDsByPath": {
+            "/System/Library/CoreServices/Finder.app": "com.apple.finder",
+        },
+        "applicationPath": "/System/Library/CoreServices/Finder.app",
+        "applicationPaths": ["/System/Library/CoreServices/Finder.app"],
+        "inputTypeIdentifier": "com.apple.Automator.fileSystemObject",
+        "outputTypeIdentifier": "com.apple.Automator.nothing",
+        "presentationMode": 15,
+        "processesInput": False,
+        "serviceApplicationBundleID": "com.apple.finder",
+        "serviceApplicationPath": "/System/Library/CoreServices/Finder.app",
+        "serviceInputTypeIdentifier": "com.apple.Automator.fileSystemObject",
+        "serviceOutputTypeIdentifier": "com.apple.Automator.nothing",
+        "serviceProcessesInput": False,
+        "systemImageName": "NSActionTemplate",
+        "useAutomaticInputType": False,
+        "workflowTypeIdentifier": "com.apple.Automator.servicesMenu",
+    },
+}
+with open(wflow_path, "wb") as f:
+    plistlib.dump(wflow, f)
+
+info = {
+    "NSServices": [
+        {
+            "NSBackgroundColorName": "background",
+            "NSIconName": "NSActionTemplate",
+            "NSMenuItem": {"default": "VideoCrunch"},
+            "NSMessage": "runWorkflowAsService",
+            "NSRequiredContext": {
+                "NSApplicationIdentifier": "com.apple.finder",
+            },
+            "NSSendFileTypes": ["public.folder", "public.movie"],
+        }
+    ]
+}
+with open(info_path, "wb") as f:
+    plistlib.dump(info, f)
+PY
 
 /System/Library/CoreServices/pbs -flush 2>/dev/null || true
 
