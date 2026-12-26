@@ -17,7 +17,7 @@ Dieses Dokument bündelt alle fertigen Felder für **App Store Connect** (Deutsc
 | **App Store Display Name (DE / EN)** | `VideoCrunch – Videokonverter` / `VideoCrunch: Video Converter` *(im Dock/Menü bleibt `VideoCrunch` über `CFBundleName`)* |
 | **Bundle ID** | `io.github.ralksta.videocrunch` |
 | **Platform / Architecture** | macOS `14.0+` · Apple Silicon (`arm64`) |
-| **Version / Build** | `1.0` (`1`) |
+| **Version / Build** | `1.0` (`2`) |
 | **Primary Category** | `Video` (`public.app-category.video`) |
 | **Secondary Category** | `Utilities` |
 | **Pricing** | Free / Kostenlos (keine In-App-Käufe, keine Abos, keine Wasserzeichen) |
@@ -195,8 +195,9 @@ Quick verification steps:
 
 App Sandbox & Bundled Helpers Notes:
 - Network entitlements are intentionally omitted; all processing occurs strictly on-device.
-- VideoCrunch requests `com.apple.security.files.user-selected.read-write`, `com.apple.security.files.bookmarks.app-scope` (for persistent custom destination folders chosen by the user), and `com.apple.security.assets.movies.read-write` (for direct access inside ~/Movies).
+- VideoCrunch requests `com.apple.security.files.user-selected.read-write`, `com.apple.security.files.bookmarks.app-scope` (for persistent custom destination folders chosen by the user).
 - Embedded CLI helpers inside Contents/Helpers/ (LGPL v2.1+ FFmpeg/FFprobe, BSD SVT-AV1/dav1d, and PSF CPython runtime) are signed with `com.apple.security.app-sandbox` and `com.apple.security.inherit`. Complete open-source license texts, configure details, and upstream source links are viewable inside the app under VideoCrunch → About VideoCrunch → Open-Source Licenses…, and our Custom EULA complies with LGPL v2.1 Section 6.
+- Python note (Guideline 2.5.2): the bundled CPython runtime only executes the fixed, signed, read-only scripts shipped in Contents/Resources/Engine (media analysis and FFmpeg orchestration). The app does not download, install or update any code, does not execute user-supplied code, and has no network entitlement. It does not use the itms-services scheme; a former string match in Python's stdlib (urllib.parse) has been removed from the bundle.
 
 Contact: videocrunch@ralfus.de
 ```

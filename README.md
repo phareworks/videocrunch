@@ -76,11 +76,17 @@ bash crunch.sh ~/Videos/clip.mp4 --codec av1 --preset best
 
 Key flags: `--codec {hevc,av1}` (default hevc), `--encoder
 {auto,av1_nvenc,av1_software,libx265,nvenc,qsv,vaapi,videotoolbox}` (default auto-detect), `--preset
-{fast,balanced,best}`, `--audio-mode {enhanced,moderate,standard}`, `--q N`
+{fast,balanced,best}`, `--min-size MIN_SIZE` (skip files smaller than N MB),
+`--audio-mode {enhanced,moderate,standard}`, `--copy-audio`, `--video-mode
+{compress,copy}` (default compress), `--q N`
 (force a starting quality and search linearly from there instead of via
 binary search), `--scale-height H` (downscale so the shorter side is H —
 1080 means 1080p in either orientation, a vertical 4K clip becomes 1080x1920), `--ss`/`--to`
-(trim), `--force` (encode even if the savings heuristic says it's not worth
+(trim), `--crop W:H:X:Y` (explicit crop in display pixels; overrides `--crop-bars`),
+`--preview DIR` (encode only a short hotspot segment into `DIR` for review),
+`--output-dir DIR` (write outputs into `DIR` instead of next to the source),
+`--port PORT` (notify a companion server via `GET /api/mark_optimized?path=<path>`),
+`--force` (encode even if the savings heuristic says it's not worth
 it), `--min-ssim S` (move the hard quality floor for this run — the default
 is 0.970; check by eye before lowering it),
 `--no-presearch` (skip the sample-clip pre-search, always run the full
@@ -94,8 +100,10 @@ is left alone; the bitrate ladder drops with it, and the result comes out
 about a quarter smaller), `--crop-bars` cuts away black bars that
 `cropdetect` finds at five points through the video (only when all agree,
 and never more than half the picture), and `--no-audio` leaves the sound
-out. The quality check compares against the source with the same edits, so
-SSIM measures the encode, not the edit. `batch.py` forwards all three.
+out. `--crop W:H:X:Y` crops to an explicit rectangle and overrides
+`--crop-bars`. The quality check compares against the source with the same
+edits, so SSIM measures the encode, not the edit. `batch.py` forwards all of
+them.
 
 ### 3. `scan.py` — rank folders and files without encoding anything
 
@@ -145,7 +153,10 @@ above).
 marked files in parallel with a live status table and a persistent log; you
 normally reach it through `scan.py` or the app, not directly. For names that
 contain commas, `--files-from list.txt` reads one path per line instead. It
-also takes `--codec`, `--min-ssim S`, `--scale-height H` and `--replace` and
+also takes `--codec`, `--audio-mode {enhanced,standard}`, `--video-mode
+{compress,copy}`, `--min-ssim S`, `--scale-height H`, `--half-fps`,
+`--crop-bars`, `--crop W:H:X:Y`, `--no-audio`, `--ss TIME`, `--to TIME`,
+`--port PORT`, `--output-dir DIR`, and `--replace` and
 forwards them to every per-file encode, reads each worker's verdict from its
 `--json-out` file rather than from its console output, and can write the
 whole batch's results with its own `--json-out`. `--events` replaces the
@@ -167,8 +178,9 @@ replaced). ffmpeg cuts the range, drops to the frame rate, scales (never up)
 and tone-maps HDR (iPhone HLG, HDR10) to BT.709; gifski makes the GIF, or
 ffmpeg's `palettegen`/`paletteuse` when gifski is not installed
 (`--encoder` picks one). `--speed 0.5` plays it in slow motion, `--speed 2`
-as a time-lapse (same frame rate, half or double the frames). `--json-out`
-and `--events` work as in `batch.py`.
+as a time-lapse (same frame rate, half or double the frames). `--crop W:H:X:Y`
+crops before scaling; `--output PATH` and `--output-dir DIR` set the target
+path or directory. `--json-out` and `--events` work as in `batch.py`.
 
 ### 5. `fit.py` — under a size, for mail or chat
 
@@ -186,8 +198,10 @@ fill without turning to mush), and 48–60 fps footage is halved when even
 the bitrate drops by what was missing and it tries again (three times at
 most). Writes `clip_25MB.mp4` next to the video; the original stays. A video
 already under the size is skipped, one too long for it says so with the
-longest length that would fit. Takes `--codec`, `--half-fps`, `--crop-bars`,
-`--no-audio`, `--ss`/`--to`, and `--json-out`/`--events` as in `batch.py`.
+longest length that would fit. Takes `--codec`, `--audio-mode
+{enhanced,standard}`, `--half-fps`, `--crop-bars`, `--crop W:H:X:Y`,
+`--no-audio`, `--ss`/`--to`, `--output-dir DIR`, and `--json-out`/`--events`
+as in `batch.py`.
 
 ### 6. `inspect_media.py` — stream details, pre-flight warnings and bitrate curve
 
@@ -204,6 +218,7 @@ checked during encoding), and lists beforehand what a re-encode would drop
 
 ```bash
 python3 concat.py part1.mp4 part2.mp4 --events --json-out report.json
+python3 concat.py --files-from order.txt --output-dir out/ --json-out report.json
 ```
 
 Verifies matching codec, resolution, and SDR/HDR state, then joins the clips

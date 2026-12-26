@@ -320,7 +320,7 @@ capture date, GPS coordinates and camera model.
 
 | Stream | Treatment |
 |:---|:---|
-| Video | `-map 0:v:0` |
+| Video | `-map 0:V:0` (skips embedded cover art / `attached_pic`) |
 | Audio | every track mapped; the first gets the loudnorm chain (`-filter:a:0`), the rest are re-encoded flat (using Apple's `aac_at` AudioToolbox encoder on macOS when available, `aac` elsewhere). `--copy-audio` copies instead |
 | Subtitles | text-based (`subrip`, `ass`, `webvtt`, …) converted to `mov_text` |
 | Data | never mapped — the mp4 muxer rejects most of them (iPhone timecode/metadata tracks, `mebx`); named in one note |
@@ -489,15 +489,17 @@ All tuning constants live at the top of `videocrunch.py`:
 ```
 usage: videocrunch.py [-h]
                       [--encoder {auto,av1_nvenc,av1_software,libx265,nvenc,qsv,vaapi,videotoolbox}]
-                       [--codec {hevc,av1}] [--min-size MIN_SIZE]
-                       [--copy-audio]
-                       [--audio-mode {enhanced,moderate,standard}] [--ss SS]
-                       [--to TO] [--video-mode {compress,copy}] [--q Q]
-                       [--scale-height H] [--port PORT]
-                       [--preset {fast,balanced,best}] [--force]
-                       [--min-ssim S] [--replace] [--json-out PATH]
-                       [--no-presearch]
-                       [files ...]
+                      [--codec {hevc,av1}] [--min-size MIN_SIZE]
+                      [--copy-audio]
+                      [--audio-mode {enhanced,moderate,standard}]
+                      [--preview DIR] [--ss SS] [--to TO]
+                      [--video-mode {compress,copy}] [--q Q]
+                      [--scale-height H] [--half-fps] [--crop-bars]
+                      [--crop W:H:X:Y] [--no-audio] [--port PORT]
+                      [--preset {fast,balanced,best}] [--force] [--min-ssim S]
+                      [--replace] [--json-out PATH] [--no-presearch]
+                      [--output-dir DIR]
+                      [files ...]
 ```
 
 | Flag | Purpose |
@@ -507,17 +509,34 @@ usage: videocrunch.py [-h]
 | `--min-size MIN_SIZE` | Skip files smaller than N MB |
 | `--copy-audio` | Copy audio without re-encoding |
 | `--audio-mode {enhanced,moderate,standard}` | Loudness target: moderate (default, -19 LUFS), enhanced (-16 LUFS), standard (no normalization) |
+| `--preview DIR` | Encode only a short hotspot segment into `DIR` (`source.mp4`, `preview.mp4`, `preview.json`) for inspection before a full run |
 | `--ss` / `--to` | Trim start/end time before encoding |
 | `--video-mode {compress,copy}` | compress (default) or passthrough |
 | `--q N` | Manual starting quality — searches linearly from there instead of binary search |
 | `--scale-height H` | Downscale so the shorter side is H (ignored if the source is already that small) |
+| `--half-fps` | Halve 48/50/60 fps footage to 24/25/30 fps (slow motion above 60 fps stays unchanged) |
+| `--crop-bars` | Detect and crop black letterbox/pillarbox bars across the clip |
+| `--crop W:H:X:Y` | Crop video to rectangle `W:H:X:Y` in display pixels (overrides `--crop-bars`) |
+| `--no-audio` | Leave every audio track out |
 | `--port PORT` | Notify a companion server on this port when a file is done, via `GET /api/mark_optimized?path=<path>` |
 | `--preset {fast,balanced,best}` | Encoder-specific speed/quality preset |
 | `--force` | Encode even when `savings.py` predicts it isn't worth it |
 | `--min-ssim S` | Move the hard quality floor for this run (0 < S ≤ 1, default `SSIM_MIN`); `batch.py` accepts it too and forwards it per file |
 | `--replace` | Put the result in the source's place; the original goes to the trash |
-| `--json-out PATH` | Write the run's machine-readable result to PATH (see below) |
+| `--json-out PATH` | Write the run's machine-readable result to PATH (see above) |
 | `--no-presearch` | Always run the full search on the whole file |
+| `--output-dir DIR` | Write output files into `DIR` instead of next to the source |
+
+### Companion Scripts
+
+| Script | Flags |
+|:---|:---|
+| `batch.py` | `--files` \| `--files-from PATH`, `--port PORT`, `--audio-mode {enhanced,standard}`, `--json-out PATH`, `--scale-height H`, `--codec {hevc,av1}`, `--ss TIME`, `--to TIME`, `--replace`, `--half-fps`, `--crop-bars`, `--crop W:H:X:Y`, `--no-audio`, `--events`, `--video-mode {compress,copy}`, `--min-ssim S`, `--output-dir DIR` |
+| `fit.py` | `[files ...]`, `--files-from PATH`, `--max-mb MAX_MB`, `--codec {hevc,av1}`, `--audio-mode {enhanced,standard}`, `--no-audio`, `--half-fps`, `--crop-bars`, `--crop W:H:X:Y`, `--ss TIME`, `--to TIME`, `--json-out PATH`, `--events`, `--output-dir DIR` |
+| `gif.py` | `input`, `--ss TIME`, `--to TIME`, `--width WIDTH`, `--fps FPS`, `--quality QUALITY`, `--speed SPEED`, `--crop W:H:X:Y`, `--encoder {gifski,ffmpeg}`, `--output OUTPUT`, `--output-dir DIR`, `--json-out PATH`, `--estimate`, `--events` |
+| `scan.py` | `PATH [PATH ...]`, `--codec {hevc,av1}`, `--limit LIMIT`, `--audio-mode {enhanced,standard}`, `--port PORT`, `--no-encode`, `--json` |
+| `concat.py` | `[files ...]`, `--files-from PATH`, `--json-out PATH`, `--events`, `--output-dir DIR` |
+| `inspect_media.py` | `file`, `--json` |
 
 Examples:
 

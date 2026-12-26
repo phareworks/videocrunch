@@ -17,10 +17,12 @@ Run `python3 <skill-dir>/<script>.py` (or `.venv/bin/python3` if present); zero 
 | "shrink / re-encode this video without losing quality" | `videocrunch.py FILE --json-out result.json` |
 | "show me a preview of the hardest part first" | `videocrunch.py FILE --preview DIR` (inspect `DIR/source.mp4`, `DIR/preview.mp4`, `DIR/preview.json`) |
 | "shrink all recommended videos in this folder" | `scan.py FOLDER --json --no-encode`, then `batch.py --files-from list.txt --events --json-out batch.json` |
-| "shrink and downscale 4K to 1080p / halve 60fps / crop black bars" | `videocrunch.py FILE --scale-height 1080 --half-fps --crop-bars --json-out result.json` |
+| "shrink and downscale 4K to 1080p / halve 60fps / crop black bars" | `videocrunch.py FILE --scale-height 1080 --half-fps --crop-bars --json-out result.json` (or `--crop W:H:X:Y`, `--no-audio`, `--audio-mode`, `--output-dir DIR`, `--port PORT`) |
 | "trim losslessly without re-encoding" | `videocrunch.py FILE --ss 00:00:10 --to 00:00:30 --video-mode copy --copy-audio --json-out result.json` |
-| "make this fit under 25 MB for mail / chat" | `fit.py FILE --max-mb 25 --json-out result.json` |
-| "make a GIF from 3s to 7s" | `gif.py FILE --ss 3 --to 7 --width 480 --fps 15 --quality 90 --json-out result.json` (`--estimate` checks expected size first) |
+| "make this fit under 25 MB for mail / chat" | `fit.py FILE --max-mb 25 --json-out result.json` (also supports `--audio-mode`, `--no-audio`, `--half-fps`, `--crop-bars`, `--crop W:H:X:Y`, `--ss`/`--to`, `--output-dir DIR`) |
+| "make a GIF from 3s to 7s" | `gif.py FILE --ss 3 --to 7 --width 480 --fps 15 --quality 90 --json-out result.json` (`--estimate` checks expected size first; also `--speed`, `--crop W:H:X:Y`, `--output`, `--output-dir DIR`) |
+| "inspect streams, warnings & bitrate hotspots" | `inspect_media.py FILE --json` |
+| "join compatible clips losslessly" | `concat.py PART1 PART2 --events --json-out report.json` (or `--files-from order.txt`, `--output-dir DIR`) |
 
 ## Workflow (in this order)
 

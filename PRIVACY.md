@@ -19,7 +19,7 @@ VideoCrunch is designed from the ground up to run **100% locally offline** on yo
 
 ### 2. Local File & Folder Access
 
-VideoCrunch accesses video files and destination folders **only when you explicitly select them** (via drag-and-drop, the Open dialog, or the output folder picker) or via macOS standard Movies folder entitlement (`com.apple.security.assets.movies.read-write`):
+VideoCrunch accesses video files and destination folders **only when you explicitly select them** (via drag-and-drop, the Open dialog, or the output folder picker):
 
 - **App-Scoped Security Bookmarks:** If you configure a custom output folder or grant persistent write permission to a destination folder, macOS stores an encrypted, app-scoped security bookmark locally so you do not have to re-authorize that folder on future runs. You can clear saved folder permissions anytime in **VideoCrunch → Settings → Output Location → Reset Access**.
 - **Safe Handling of Originals:** By default, VideoCrunch saves new files alongside your original videos (`_opt.mp4`, `_trim.mp4`, `_merged.mp4`, `_25MB.mp4`, or `.gif`) and leaves originals untouched. When **Move Originals to Trash** is enabled, originals are moved to your macOS Trash only after output integrity verification succeeds.
@@ -63,7 +63,7 @@ VideoCrunch arbeitet zu **100 % lokal und offline** direkt auf deinem Mac:
 
 ### 2. Lokaler Datei- und Ordnerzugriff
 
-VideoCrunch greift ausschließlich auf Videos und Zielordner zu, die du **aktiv selbst auswählst** (per Drag-and-Drop, Öffnen-Dialog oder Zielordner-Auswahl) sowie im Rahmen der macOS-Sandbox-Berechtigung für den Ordner *Filme* (`com.apple.security.assets.movies.read-write`):
+VideoCrunch greift ausschließlich auf Videos und Zielordner zu, die du **aktiv selbst auswählst** (per Drag-and-Drop, Öffnen-Dialog oder Zielordner-Auswahl):
 
 - **App-bezogene Security-Scoped Bookmarks:** Wenn du einen eigenen Ausgabeordner festlegst oder Schreibzugriff für einen Ordner erlaubst, speichert macOS diese Freigabe lokal in einem app-spezifischen Bookmark, damit zukünftige Durchläufe ohne erneute Rückfrage laufen. Gespeicherte Ordner-Freigaben lassen sich jederzeit unter **VideoCrunch → Einstellungen → Ausgabeort → Zugriff zurücksetzen** löschen.
 - **Schutz deiner Originale:** Standardmäßig bleiben Originaldateien unangetastet (`_opt.mp4`, `_trim.mp4`, `_merged.mp4` usw. entstehen daneben). Nur wenn **Originale in den Papierkorb** ausdrücklich aktiviert ist und die abschließende Integritätsprüfung der neuen Datei bestanden wurde, wandert das Original in den macOS-Papierkorb.
