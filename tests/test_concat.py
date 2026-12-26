@@ -62,6 +62,11 @@ class TestConcatListAndNaming:
         assert listing.startswith("file '")
         assert "'\\''26, Tag 1.mp4'\n" in listing
 
+    def test_rejects_newline_in_path(self, tmp_path):
+        clip = tmp_path / "bad\nname.mp4"
+        with pytest.raises(ValueError):
+            concat.format_concat_list([clip])
+
     def test_output_path_never_overwrites(self, tmp_path):
         first = tmp_path / "clip.mov"
         assert concat.output_path_for(first) == tmp_path / "clip_merged.mp4"
@@ -108,3 +113,7 @@ def test_real_concat_merges_without_reencoding(tmp_path):
     events = [json.loads(ln) for ln in run.stdout.splitlines() if ln.startswith("{")]
     assert events[0]["event"] == "start"
     assert events[-1]["event"] == "summary" and events[-1]["succeeded"] == 1
+    assert all(e["v"] == 1 for e in events)
+    done = [e for e in events if e["event"] == "file_done"][-1]
+    assert done["output_path"] == str(out.resolve())
+    assert "duration" in done

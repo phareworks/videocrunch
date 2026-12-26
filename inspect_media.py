@@ -18,6 +18,7 @@ from crunch_utils import (
     MOV_TEXT_SUBTITLES,
     build_stream_args,
     dolby_vision_info,
+    extract_stream_rotation,
     first_video_stream,
     is_attached_pic,
     is_hdr,
@@ -41,22 +42,7 @@ def _parse_fps(stream: dict | None) -> float:
         return 0.0
 
 
-def _stream_rotation(stream: dict | None) -> int:
-    if not stream:
-        return 0
-    for sd in stream.get("side_data_list") or []:
-        if "rotation" in sd:
-            try:
-                return int(float(sd["rotation"]))
-            except (TypeError, ValueError):
-                pass
-    rot_tag = (stream.get("tags") or {}).get("rotate")
-    if rot_tag is not None:
-        try:
-            return int(float(rot_tag))
-        except (TypeError, ValueError):
-            pass
-    return 0
+_stream_rotation = extract_stream_rotation
 
 
 def _bit_depth(stream: dict | None) -> int:

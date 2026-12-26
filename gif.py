@@ -26,8 +26,22 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from crunch_utils import drain_pipe_async, finish_pipe_drain
-from videocrunch import abort_on_sigterm, get_video_info, parse_time_to_seconds, stop_encoder
+from crunch_utils import (
+    drain_pipe_async,
+    emit_event,
+    finish_pipe_drain,
+)
+from crunch_utils import (
+    output_path_for as _shared_output_path_for,
+)
+from fit import publish
+from videocrunch import (
+    abort_on_sigterm,
+    get_video_info,
+    parse_crop,
+    parse_time_to_seconds,
+    stop_encoder,
+)
 
 DEFAULT_WIDTH = 480
 DEFAULT_FPS = 15
@@ -48,31 +62,25 @@ event_stream = None
 
 def emit(event: str, **fields) -> None:
     """One machine-readable line, in batch.py's --events format."""
-    if event_stream is None:
-        return
-    event_stream.write(json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n")
-    event_stream.flush()
+    emit_event(event_stream, event, version=None, **fields)
 
 
 def output_path_for(src: Path, output_dir: Optional[Path] = None) -> Path:
     """`clip.gif` next to the video (or in output_dir), or `clip 2.gif` when taken."""
-    dest_dir = Path(output_dir).expanduser() if output_dir else src.parent
-    candidate = dest_dir / f"{src.stem}.gif"
-    n = 2
-    while candidate.exists():
-        candidate = dest_dir / f"{src.stem} {n}.gif"
-        n += 1
-    return candidate
+    return _shared_output_path_for(src, suffix="", ext=".gif", output_dir=output_dir)
 
 
 def is_hdr(info: dict) -> bool:
     return str(info.get("color_transfer") or "") in HDR_TRANSFERS
 
 
-def video_filter(fps: int, width: int, hdr: bool, speed: float = 1.0) -> str:
-    """Speed, then frame rate (fewer frames to scale), never wider than the source."""
+def video_filter(fps: int, width: int, hdr: bool, speed: float = 1.0, crop: Optional[str] = None) -> str:
+    """Speed, frame rate (fewer frames to scale), optional crop, never wider than the source."""
     steps = [f"setpts=PTS/{speed:g}"] if speed != 1 else []
-    steps += [f"fps={fps}", f"scale=w='min({width},iw)':h=-2:flags=lanczos"]
+    steps.append(f"fps={fps}")
+    if crop:
+        steps.append(f"crop={crop}")
+    steps.append(f"scale=w='min({width},iw)':h=-2:flags=lanczos")
     if hdr:
         steps.append(TONEMAP)
     # 8-bit 4:2:0: what yuv4mpegpipe hands gifski (10-bit or NV12 it refuses).
@@ -123,10 +131,10 @@ def _pump(stream, sink: list) -> None:
         sink.append(chunk.decode("utf-8", "replace"))
 
 
-def _run_gifski(src, out, start, end, fps, width, quality, hdr, speed, on_frames, procs):
+def _run_gifski(src, out, start, end, fps, width, quality, hdr, speed, on_frames, procs, crop=None):
     reader = subprocess.Popen(
         _input_args(src, start, end, hdr)
-        + ["-vf", video_filter(fps, width, hdr, speed), "-f", "yuv4mpegpipe", "-"],
+        + ["-vf", video_filter(fps, width, hdr, speed, crop=crop), "-f", "yuv4mpegpipe", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     err_thread, err_chunks = drain_pipe_async(reader.stderr)
     writer = subprocess.Popen(
@@ -152,8 +160,8 @@ def _run_gifski(src, out, start, end, fps, width, quality, hdr, speed, on_frames
                            or "gifski failed")
 
 
-def _run_ffmpeg(src, out, start, end, fps, width, hdr, speed, on_frames, procs):
-    graph = (f"{video_filter(fps, width, hdr, speed)},split[a][b];"
+def _run_ffmpeg(src, out, start, end, fps, width, hdr, speed, on_frames, procs, crop=None):
+    graph = (f"{video_filter(fps, width, hdr, speed, crop=crop)},split[a][b];"
              f"[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a")
     proc = subprocess.Popen(
         _input_args(src, start, end, hdr)
@@ -174,20 +182,21 @@ def _run_ffmpeg(src, out, start, end, fps, width, hdr, speed, on_frames, procs):
 
 
 def encode(src, out, start, end, fps, width, quality, hdr, encoder, on_frames=lambda n: None,
-           speed=1.0):
+           speed=1.0, crop=None):
     """Write the GIF to `out`. HDR falls back to no tone-mapping if OpenCL fails."""
     procs: list = []
     try:
         try:
             if encoder == "gifski":
-                _run_gifski(src, out, start, end, fps, width, quality, hdr, speed, on_frames, procs)
+                _run_gifski(src, out, start, end, fps, width, quality, hdr, speed, on_frames, procs, crop=crop)
             else:
-                _run_ffmpeg(src, out, start, end, fps, width, hdr, speed, on_frames, procs)
+                _run_ffmpeg(src, out, start, end, fps, width, hdr, speed, on_frames, procs, crop=crop)
         except RuntimeError:
             if not hdr:
                 raise
             # Washed-out colours beat no GIF at all.
-            encode(src, out, start, end, fps, width, quality, False, encoder, on_frames, speed)
+            Path(out).unlink(missing_ok=True)
+            encode(src, out, start, end, fps, width, quality, False, encoder, on_frames, speed, crop=crop)
     finally:
         for p in procs:
             if p.poll() is None:
@@ -216,6 +225,8 @@ def build_parser():
     p.add_argument("--quality", type=int, default=DEFAULT_QUALITY, help="1-100 (gifski)")
     p.add_argument("--speed", type=float, default=1.0,
                    help="Playback speed: 2 = twice as fast, 0.5 = slow motion")
+    p.add_argument("--crop", metavar="W:H:X:Y",
+                   help="Crop video to rectangle W:H:X:Y before scaling")
     p.add_argument("--encoder", choices=["gifski", "ffmpeg"],
                    help="Default: gifski when installed, else ffmpeg")
     p.add_argument("--output", help="Where to write the GIF (default: next to the video)")
@@ -239,6 +250,12 @@ def main() -> int:
     if not 0.1 <= args.speed <= 10:
         build_parser().error("--speed must be between 0.1 and 10")
     info = get_video_info(src) if src.is_file() else None
+    crop = None
+    if args.crop:
+        try:
+            crop = parse_crop(args.crop, (info or {}).get("width") or 0, (info or {}).get("height") or 0)
+        except ValueError as exc:
+            build_parser().error(str(exc))
     start, end = clip_range(args.ss, args.to, (info or {}).get("duration") or 0.0)
     hdr = bool(info) and is_hdr(info)
 
@@ -251,7 +268,7 @@ def main() -> int:
             sample = Path(tmp) / "sample.gif"
             try:
                 encode(src, sample, s0, s1, args.fps, args.width, args.quality, hdr, encoder,
-                       speed=args.speed)
+                       speed=args.speed, crop=crop)
             except (RuntimeError, OSError) as e:
                 print(json.dumps({"error": str(e)}))
                 return 1
@@ -283,8 +300,8 @@ def main() -> int:
         if not info or end <= start:
             raise RuntimeError("Video nicht lesbar oder leerer Bereich")
         encode(src, part, start, end, args.fps, args.width, args.quality, hdr, encoder, on_frames,
-               speed=args.speed)
-        part.replace(out)
+               speed=args.speed, crop=crop)
+        publish(part, out)
         width, height = gif_size(out)
         result.update(status="success", size_bytes=out.stat().st_size, width=width,
                       height=height, frames=total, duration_sec=round((end - start) / args.speed, 3))

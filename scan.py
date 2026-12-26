@@ -15,12 +15,14 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Optional
 
@@ -28,6 +30,7 @@ from crunch_utils import (
     DEFAULT_HISTORY_PATH,
     disk_headroom_needed,
     estimate_runtime_sec,
+    extract_stream_rotation,
     first_video_stream,
     history_throughput,
     read_encode_history,
@@ -55,6 +58,9 @@ from videocrunch import (
 VIDEO_EXTENSIONS = frozenset({
     '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v',
     '.mpg', '.mpeg', '.ts',
+})
+SKIP_DIRS = frozenset({
+    '.git', '.Trash', '.Spotlight-V100', '.fseventsd', '@eaDir',
 })
 MIN_LISTED_SAVED_PCT = 10.0
 # Below this a file is listed but not ticked: a few megabytes are not worth
@@ -106,14 +112,23 @@ def find_videos(root: Path) -> list[Path]:
     just compress an encode of an encode.
     """
     found = []
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        if path.suffix.lower() not in VIDEO_EXTENSIONS:
-            continue
-        if path.stem.endswith(("_opt", "_rejected")) or "._staging_q" in path.name:
-            continue
-        found.append(path)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SKIP_DIRS and not d.lower().endswith(".photoslibrary")
+        ]
+        parent = Path(dirpath)
+        for name in filenames:
+            suffix = os.path.splitext(name)[1].lower()
+            if suffix not in VIDEO_EXTENSIONS:
+                continue
+            stem = os.path.splitext(name)[0]
+            if stem.endswith(("_opt", "_rejected")) or "._staging_q" in name:
+                continue
+            path = parent / name
+            if not path.is_file():
+                continue
+            found.append(path)
     return sorted(found)
 
 
@@ -144,16 +159,34 @@ def probe_to_media(file_path: str, probe: dict) -> Optional[dict]:
     else:
         fps = _as_float(fps_str)
 
-    return {
+    coded_w = _as_int(video_stream.get("width", 0))
+    coded_h = _as_int(video_stream.get("height", 0))
+    disp_w, disp_h = coded_w, coded_h
+    sar_str = str(video_stream.get("sample_aspect_ratio") or "")
+    if ":" in sar_str and coded_w > 0 and coded_h > 0:
+        sar_n, _, sar_d = sar_str.partition(":")
+        sar_nf, sar_df = _as_float(sar_n), _as_float(sar_d)
+        if sar_nf > 0 and sar_df > 0 and abs(sar_nf / sar_df - 1.0) > 1e-3:
+            disp_w = round(coded_w * sar_nf / sar_df)
+
+    rotation = extract_stream_rotation(video_stream)
+    if abs(rotation) % 360 in (90, 270):
+        disp_w, disp_h = disp_h, disp_w
+
+    record = {
         "file_path": file_path,
         "size_mb": round(size_bytes / (1024 * 1024), 2),
         "bitrate_mbps": round(bitrate_bps / 1_000_000, 2),
         "codec": video_stream.get("codec_name", "unknown"),
         "duration_sec": round(duration, 2),
-        "width": _as_int(video_stream.get("width", 0)),
-        "height": _as_int(video_stream.get("height", 0)),
+        "width": disp_w,
+        "height": disp_h,
         "frame_rate": round(fps, 3),
     }
+    if (disp_w, disp_h) != (coded_w, coded_h):
+        record["coded_width"] = coded_w
+        record["coded_height"] = coded_h
+    return record
 
 
 def parse_selection(text: str, count: int) -> list[int]:
@@ -361,7 +394,7 @@ class EncodeHistory:
                  min_ssim: Optional[float] = MIN_QUALITY) -> None:
         self.path = resolve_history_path(path)
         self.min_ssim = min_ssim
-        self._mtime: float = -1.0
+        self._stat_key: tuple[int, int] | None = None
         # bucket (resolution_class, bitrate_class) -> [(lowered codec str, saved_pct), ...]
         self._index: dict[tuple[str, str], list[tuple[str, float]]] = {}
         self._lock = threading.Lock()
@@ -369,12 +402,13 @@ class EncodeHistory:
     def _reload_if_stale(self) -> None:
         with self._lock:
             try:
-                mtime = self.path.stat().st_mtime
+                st = self.path.stat()
+                stat_key = (st.st_mtime_ns, st.st_size)
             except OSError:
                 self._index = {}
-                self._mtime = -1.0
+                self._stat_key = None
                 return
-            if mtime == self._mtime:
+            if stat_key == self._stat_key:
                 return
             index: dict[tuple[str, str], list[tuple[str, float]]] = {}
             try:
@@ -401,7 +435,7 @@ class EncodeHistory:
             except OSError:
                 index = {}
             self._index = index
-            self._mtime = mtime
+            self._stat_key = stat_key
 
     def median_saved_pct(self, target_codec: str, height: int, source_kbps: float,
                          min_samples: int = 3) -> Optional[tuple]:
@@ -564,14 +598,24 @@ def probe_all(paths: list[Path], quiet: bool = False) -> list[dict]:
     done = 0
     total = len(paths)
     out = sys.stderr if quiet else sys.stdout
+    is_tty = out.isatty()
+    last_emit = 0.0
     with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as executor:
-        for entry in executor.map(probe_file, paths):
+        futures = {executor.submit(probe_file, p): p for p in paths}
+        for future in as_completed(futures):
+            entry = future.result()
             done += 1
-            out.write(f"\r{Y}Lese Metadaten...{NC} {done}/{total}")
-            out.flush()
+            now = time.monotonic()
+            if is_tty or done == total or now - last_emit >= 0.25:
+                prefix = "\r" if is_tty else ""
+                suffix = "" if is_tty else "\n"
+                out.write(f"{prefix}{Y}Lese Metadaten...{NC} {done}/{total}{suffix}")
+                out.flush()
+                last_emit = now
             if entry is not None:
                 entries.append(entry)
-    out.write("\r" + " " * 40 + "\r")
+    if is_tty:
+        out.write("\r" + " " * 40 + "\r")
     return entries
 
 
@@ -774,7 +818,8 @@ def read_batch_results(path) -> list:
 
 
 def run_batch(paths: list, audio_mode: str, port=None, scale_height=None,
-              replace: bool = False, results_file=None, min_ssim=None) -> int:
+              replace: bool = False, results_file=None, min_ssim=None,
+              codec: str = "hevc") -> int:
     """Hand the marked files to batch.py for parallel encoding."""
     # A list file, not --files: a comma in a name would split the path.
     with tempfile.NamedTemporaryFile('w', suffix='.txt', encoding='utf-8',
@@ -782,15 +827,16 @@ def run_batch(paths: list, audio_mode: str, port=None, scale_height=None,
         listing.write("".join(f"{p}\n" for p in paths))
     try:
         return _run_batch(listing.name, audio_mode, port, scale_height,
-                          replace, results_file, min_ssim)
+                          replace, results_file, min_ssim, codec=codec)
     finally:
         os.unlink(listing.name)
 
 
 def _run_batch(listing, audio_mode, port, scale_height, replace,
-               results_file, min_ssim) -> int:
+               results_file, min_ssim, codec: str = "hevc") -> int:
     cmd = [sys.executable, str(Path(__file__).parent / "batch.py"),
-           '--files-from', listing, '--audio-mode', audio_mode]
+           '--files-from', listing, '--audio-mode', audio_mode,
+           '--codec', codec]
     if results_file:
         cmd.extend(['--json-out', str(results_file)])
     if min_ssim:
@@ -808,7 +854,18 @@ def _run_batch(listing, audio_mode, port, scale_height, replace,
 # Main
 # ---------------------------------------------------------------------------
 
+def _emit_json_error(message: str) -> None:
+    payload = rank([], "hevc", set(), EncodeHistory(), limit=0)
+    payload["error"] = message
+    print(json.dumps(payload))
+
+
 def main() -> int:
+    def _on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
     parser = argparse.ArgumentParser(
         description='Rank a folder\'s videos by expected re-encode savings')
     parser.add_argument('folder', nargs='+', metavar='PATH',
@@ -835,7 +892,7 @@ def main() -> int:
 
     # Everything dropped or picked at once is ranked together; a file named
     # twice (on its own and inside a named folder) is listed once.
-    inputs = [Path(p).expanduser() for p in args.folder]
+    inputs = [Path(p).expanduser().resolve() for p in args.folder]
     paths: list[Path] = []
     seen: set = set()
     for item in inputs:
@@ -848,14 +905,17 @@ def main() -> int:
             log(f"{R}Kein Ordner oder Datei: {item}{NC}")
             continue
         for path in found:
-            if path.resolve() not in seen:
-                seen.add(path.resolve())
-                paths.append(path)
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                paths.append(resolved)
     existing = [i for i in inputs if i.exists()]
     if not existing:
+        if args.json:
+            _emit_json_error("Kein Ordner oder Datei gefunden.")
         return 1
     # Names in the table are relative to what the inputs have in common.
-    root = Path(os.path.commonpath([str(i if i.is_dir() else i.parent) for i in existing]))
+    root = Path(os.path.commonpath([str((i if i.is_dir() else i.parent).resolve()) for i in existing]))
     scanned_a_folder = any(i.is_dir() for i in existing)
 
     if not paths:
@@ -868,18 +928,21 @@ def main() -> int:
         log(f"{G}Gefunden:{NC} {len(paths)} Videodateien\n")
 
     if shutil.which('ffprobe') is None:
-        log(f"{R}ffprobe nicht gefunden (PATH: {os.environ.get('PATH', '')}){NC}")
+        msg = f"ffprobe nicht gefunden (PATH: {os.environ.get('PATH', '')})"
+        log(f"{R}{msg}{NC}")
+        if args.json:
+            _emit_json_error(msg)
         return 1
 
-    entries = probe_all(paths, quiet=args.json)
-    if not entries:
+    # Files that already have an _opt.mp4 next to them are done — skip probing them.
+    exclude = {str(p) for p in paths if has_optimized_sibling(p)}
+    to_probe = [p for p in paths if str(p) not in exclude]
+    entries = probe_all(to_probe, quiet=args.json) if to_probe else []
+    if not entries and not exclude:
         log(f"{R}Keine lesbaren Videodateien.{NC}")
         if args.json:
-            print(json.dumps(rank([], args.codec, set(), EncodeHistory(), limit=args.limit)))
+            _emit_json_error("Keine lesbaren Videodateien.")
         return 1
-
-    # Files that already have an _opt.mp4 next to them are done.
-    exclude = {str(p) for p in paths if has_optimized_sibling(p)}
 
     result = rank(entries, args.codec, exclude, EncodeHistory(), limit=args.limit)
     # `results` is already truncated to `limit`; `summary` counts them all.
@@ -903,7 +966,8 @@ def main() -> int:
         term_cols = 86
     print_table(candidates, root, table_name_width(term_cols))
 
-    hidden = len(entries) - len(exclude) - summary['total_files']
+    probed_paths = {e['file_path'] for e in entries}
+    hidden = len(entries) - len(exclude & probed_paths) - summary['total_files']
     print()
     for line in summary_lines(candidates, summary, hidden_below=hidden,
                               excluded=len(exclude)):
@@ -1003,7 +1067,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="videocrunch_scan_") as tmp:
         results_file = Path(tmp) / "batch.json"
         code = run_batch(selected, args.audio_mode, args.port, scale_height, replace,
-                         results_file)
+                         results_file, codec=args.codec)
         results = read_batch_results(results_file)
 
     if not results:
@@ -1023,7 +1087,7 @@ def main() -> int:
             retry = retry_paths(results)
             if retry:
                 return run_batch(retry, args.audio_mode, args.port, scale_height,
-                                 replace, min_ssim=floor)
+                                 replace, min_ssim=floor, codec=args.codec)
             print(f"{Y}Keine Pfade in den Ergebnissen — bitte manuell wiederholen.{NC}")
     return code
 

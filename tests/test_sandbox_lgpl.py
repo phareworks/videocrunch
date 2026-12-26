@@ -1,4 +1,6 @@
 """Tests for Stage 2 Mac App Store Sandbox & LGPL Python Engine extensions."""
+import ast
+import re
 import sys
 from pathlib import Path
 
@@ -7,6 +9,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import batch  # noqa: E402
+import bitrate  # noqa: E402
 import concat  # noqa: E402
 import crunch_utils  # noqa: E402
 import fit  # noqa: E402
@@ -125,3 +128,89 @@ class TestOutputDirRouting:
         assert plan is not None
         assert plan.output_path == out_dir / "clip_opt.mp4"
         assert out_dir.is_dir()
+
+
+class TestMasBundlingInvariant:
+    def test_engine_scripts_cover_all_local_imports(self):
+        script = REPO_ROOT / "macos" / "scripts" / "embed_mas_payload.sh"
+        text = script.read_text(encoding="utf-8")
+        m = re.search(r"ENGINE_SCRIPTS=\((.*?)\)", text, re.DOTALL)
+        assert m is not None, "ENGINE_SCRIPTS array not found in embed_mas_payload.sh"
+        bundled = {tok.strip() for tok in m.group(1).split() if tok.strip()}
+        assert bundled, "ENGINE_SCRIPTS array must not be empty"
+
+        for name in sorted(bundled):
+            assert (REPO_ROOT / name).is_file(), f"Missing bundled script: {name}"
+
+        local_modules = {p.stem for p in REPO_ROOT.glob("*.py")}
+        missing = []
+        for name in sorted(bundled):
+            source = (REPO_ROOT / name).read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=name)
+            for node in ast.walk(tree):
+                imported = set()
+                if isinstance(node, ast.Import):
+                    imported = {alias.name.split(".")[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported = {node.module.split(".")[0]}
+                for mod in imported & local_modules:
+                    target = f"{mod}.py"
+                    if target not in bundled:
+                        missing.append((name, target))
+        assert not missing, f"Local imports missing from ENGINE_SCRIPTS: {missing}"
+
+
+class TestSinglePassAndEncodeResult:
+    def test_encode_result_to_dict_and_apply_to(self):
+        res = videocrunch.EncodeResult(
+            filename="clip.mov",
+            status="success",
+            quality=65,
+            ssim=0.985,
+            saved_pct=42.0,
+            saved_bytes=123456,
+            duration=12.5,
+        )
+        d = res.to_dict()
+        assert d["filename"] == "clip.mov"
+        assert d["status"] == "success"
+        assert d["quality"] == 65
+        target = {}
+        res.apply_to(target)
+        assert target == d
+
+    def test_prepare_encode_uses_single_pass_when_unpatched(self, tmp_path, monkeypatch):
+        src = tmp_path / "clip.mov"
+        src.write_bytes(b"\x00" * 4096)
+        calls = []
+
+        def fake_single_pass(path, info=None, stop_fn=None, bucket_len=5.0):
+            calls.append((path, bucket_len))
+            profile = bitrate.BitrateProfile(
+                filepath=str(path),
+                avg_bitrate_kbps=10000.0,
+                max_bitrate_kbps=15000.0,
+                min_bitrate_kbps=6000.0,
+                bitrate_variance=1000.0,
+            )
+            return profile, {0: 100000, 1: 200000}
+
+        monkeypatch.setattr(videocrunch, "get_video_info", lambda _p: {
+            "width": 1920,
+            "height": 1080,
+            "duration": 20.0,
+            "bitrate": 10_000_000,
+            "codec": "h264",
+            "fps": 30.0,
+        })
+        monkeypatch.setattr(videocrunch, "probe_stream_inventory", lambda _p: [
+            {"index": 0, "codec_type": "video", "codec_name": "h264"},
+        ])
+        monkeypatch.setattr(videocrunch, "available_decoders", lambda: {"h264"})
+        monkeypatch.setattr(videocrunch, "scan_bitrate_and_hotspots", fake_single_pass)
+
+        profile = videocrunch.select_profile("videotoolbox", "hevc", "balanced")
+        plan = videocrunch.prepare_encode(src, profile, copy_audio=True, audio_mode="standard", force=True)
+        assert plan is not None
+        assert len(calls) == 1
+        assert plan.maxrate_kbps is not None

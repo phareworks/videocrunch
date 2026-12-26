@@ -6,6 +6,7 @@ Supports: NVIDIA NVENC (RTX 4090), Apple VideoToolbox (M4 Max), Intel QuickSync 
 New in V2.4: Bitrate analyzer integration ensures output never exceeds source bitrate.
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -27,7 +28,7 @@ from typing import Any, Dict, Optional, Tuple
 # All of these live next to this file, so there is no availability dance: the
 # flags exist only because the engine used to be embedded in a larger project
 # where these modules could be absent.
-from bitrate import analyze_bitrate
+from bitrate import analyze_bitrate, scan_bitrate_and_hotspots
 from crunch_utils import (
     LOUDNORM_TARGETS,
     ROOM_TONE_FLOOR_LUFS,
@@ -40,6 +41,7 @@ from crunch_utils import (
     disk_headroom_needed,
     dolby_vision_info,
     drain_pipe_async,
+    extract_stream_rotation,
     finish_pipe_drain,
     first_video_stream,
     is_hdr,
@@ -54,11 +56,54 @@ from crunch_utils import (
 )
 from encoders import detect_hevc_optimizer_encoder
 from savings import estimate_savings_pct
+from vc_edits import (  # noqa: F401
+    CROP_SPEC_RE,
+    CROPDETECT_RE,
+    HALF_FPS_BITRATE,
+    HALF_FPS_SIZE,
+    EditRequest,
+    Edits,
+    _has_cropdetect,
+    bars_crop,
+    can_halve_fps,
+    crop_dimensions,
+    detect_black_bars_luma,
+    edits_bitrate_scale,
+    half_frame_rate,
+    luma_frame_bbox,
+    parse_crop,
+    parse_time_to_seconds,
+)
+from vc_edits import (
+    detect_black_bars as _detect_black_bars,
+)
+from vc_edits import (
+    settle_edits as _settle_edits,
+)
+from vc_fs import (  # noqa: F401
+    atomic_replace,
+    cleanup_staging_files,
+    discard_abort_leftovers,
+    keep_stagings_after_abort,
+    move_to_trash,
+    output_path_for,
+    plan_replacement,
+    should_replace,
+    trash_root_for,
+)
+from vc_profiles import (  # noqa: F401
+    ENCODER_PROFILES,
+    ENCODING_PRESET_MAP,
+    _set_flag,
+    apply_encoding_preset,
+)
+from vc_profiles import (
+    select_profile as _select_profile,
+)
 
-BITRATE_ANALYZER_AVAILABLE = True
-HW_DETECT_AVAILABLE = True
-OPTIMIZER_UTILS_AVAILABLE = True
-ADVISOR_AVAILABLE = True
+_ORIG_ANALYZE_BITRATE = analyze_bitrate
+
+VERSION = "2.4"
 
 # Logs directory
 LOG_DIR = default_log_dir()
@@ -98,213 +143,6 @@ EARLY_ABORT_RATIO = 0.95   # Abort encode early if output reaches this fraction 
 # borderline ones still get a real encode to prove themselves.
 PREFLIGHT_SKIP_PCT = MIN_SAVINGS * 0.5
 
-# Quality ranges differ per encoder
-# NVENC: CQ 0-51 (lower = better quality)
-# VideoToolbox: q:v 0-100 (higher = better quality)
-ENCODER_PROFILES = {
-    'nvenc': {
-        'name': 'NVIDIA NVENC (RTX 4090)',
-        'codec': 'hevc_nvenc',
-        'quality_range': (24, 44, 4),  # (start, max, step) - lower is better
-        'quality_direction': 1,  # +1 means increase CQ = worse quality
-        'hwaccel_input': ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'],
-        'encoder_args': [
-            '-preset', 'p5',
-            '-tune', 'hq',
-            '-rc', 'vbr',
-            '-multipass', 'fullres',   # Two-pass encode: better quality at same bitrate
-            '-tier', 'high',           # High Tier: lifts bitrate ceiling 6x vs Main (critical for 4K)
-            '-b_ref_mode', 'middle',
-            '-bf', '4',
-            '-spatial-aq', '1',
-            '-temporal-aq', '1',
-            '-aq-strength', '15',      # Max (was 8) - protects fine detail in dark areas
-            '-weighted_pred', '1',     # Better prediction for text/UI elements
-            '-rc-lookahead', '32',
-        ],
-        'quality_flag': '-cq',
-        'video_filter': 'scale_cuda=trunc(iw/2)*2:trunc(ih/2)*2:format=yuv420p',
-    },
-    'videotoolbox': {
-        'name': 'Apple VideoToolbox (M4 Max)',
-        'codec': 'hevc_videotoolbox',
-        'quality_range': (75, 45, -10),  # (start, min, step) - higher is better
-        'quality_direction': -1,  # -1 means decrease q = worse quality
-        'hwaccel_input': ['-hwaccel', 'videotoolbox'],  # Decode on Media Engine; system RAM handles filters/fallbacks
-        'encoder_args': [
-            '-profile:v', 'main',
-            '-alpha_quality', '0.75',
-            '-allow_sw', '0',  # Disable software fallback
-            '-realtime', '0',          # Allow encoder more time -> better compression on M4 Max
-            '-spatial_aq', '1',        # Spatial adaptive quantization for dark/detailed regions
-            '-prio_speed', '0',        # Favor compression efficiency over raw speed
-        ],
-        'quality_flag': '-q:v',
-        'video_filter': 'format=yuv420p,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-    },
-    'qsv': {
-        'name': 'Intel QuickSync (QSV)',
-        'codec': 'hevc_qsv',
-        'quality_range': (20, 32, 2),  # ICQ: lower is better quality
-        'quality_direction': 1,        # +1 means increase val = worse quality
-        'hwaccel_input': ['-hwaccel', 'auto'],
-        'encoder_args': [
-            '-preset', 'medium',
-            '-look_ahead', '1',
-        ],
-        'quality_flag': '-global_quality',
-        'video_filter': 'format=yuv420p,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-    },
-    'vaapi': {
-        'name': 'Intel/AMD VAAPI (Linux)',
-        'codec': 'hevc_vaapi',
-        'quality_range': (24, 34, 2),  # QP: lower is better quality
-        'quality_direction': 1,        # +1 means increase QP = worse quality
-        'hwaccel_input': ['-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi', '-vaapi_device', '/dev/dri/renderD128'],
-        'encoder_args': [
-            '-compression_level', '20',  # Slower preset for better compression
-        ],
-        'quality_flag': '-qp',
-        'video_filter': 'scale_vaapi=w=iw:h=ih:format=nv12',  # VAAPI needs NV12 surface
-    },
-    'libx265': {
-        'name': 'Software (libx265 CPU)',
-        'codec': 'libx265',
-        'quality_range': (24, 32, 2),  # CRF: lower is better quality
-        'quality_direction': 1,  # +1 means increase CRF = worse quality
-        'hwaccel_input': [],  # No hardware acceleration
-        'encoder_args': [
-            '-threads', '0',
-            '-preset', 'medium',
-            '-x265-params', 'log-level=error',
-        ],
-        'quality_flag': '-crf',
-        'video_filter': 'format=yuv420p,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-    },
-    # --- AV1 Profiles (Experimental) ---
-    'av1_software': {
-        'name': 'SVT-AV1 (Software AV1)',
-        'codec': 'libsvtav1',
-        'quality_range': (26, 40, 2),  # CRF: lower is better
-        'quality_direction': 1,
-        'hwaccel_input': ['-hwaccel', 'videotoolbox'] if sys.platform == 'darwin' else [],
-        'encoder_args': [
-            '-preset', '6',
-        ],
-        'quality_flag': '-crf',
-        'video_filter': 'format=yuv420p,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-    },
-    'av1_nvenc': {
-        'name': 'NVIDIA NVENC AV1 (RTX 40xx)',
-        'codec': 'av1_nvenc',
-        'quality_range': (28, 48, 4),  # CQ – lower is better
-        'quality_direction': 1,
-        'hwaccel_input': ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'],
-        'encoder_args': [
-            '-preset', 'p5',
-            '-tune', 'hq',
-            '-rc', 'vbr',
-            '-multipass', 'fullres',
-            '-tier', 'high',
-            '-spatial-aq', '1',
-            '-temporal-aq', '1',
-            '-rc-lookahead', '32',
-        ],
-        'quality_flag': '-cq',
-        'video_filter': 'scale_cuda=trunc(iw/2)*2:trunc(ih/2)*2:format=yuv420p',
-    },
-}
-
-# --- ENCODING PRESET MAP ---
-# Maps user-friendly preset names to encoder-specific ffmpeg preset strings.
-# Keys are user presets: 'fast' | 'balanced' | 'best'
-ENCODING_PRESET_MAP = {
-    # libx265 (CPU software encoder)
-    'libx265': {'fast': 'veryfast', 'balanced': 'medium', 'best': 'slow'},
-    # NVIDIA NVENC: p1=fastest, p7=slowest/best quality
-    'nvenc':   {'fast': 'p2',      'balanced': 'p5',    'best': 'p7'},
-    # Intel QSV: veryfast/fast/medium/slow/veryslow
-    'qsv':     {'fast': 'veryfast','balanced': 'medium', 'best': 'slow'},
-    # AV1 NVENC inherits same as nvenc
-    'av1_nvenc': {'fast': 'p2',    'balanced': 'p5',    'best': 'p7'},
-    # SVT-AV1: presets are 1-13 (lower=slower/better)
-    'libsvtav1': {'fast': '8',     'balanced': '6',     'best': '4'},
-    # VideoToolbox / VAAPI: no standard preset arg – handled separately
-}
-
-
-def _set_flag(args: list, flag: str, value: str) -> None:
-    """Replace an existing CLI flag's value or append `[flag, value]`."""
-    if flag in args:
-        idx = args.index(flag)
-        if idx + 1 < len(args):
-            args[idx + 1] = value
-            return
-    args.extend([flag, value])
-
-
-def apply_encoding_preset(profile: dict, preset: str) -> dict:
-    """
-    Return a modified copy of *profile* with the encoding preset applied.
-    For encoders that support a -preset arg (nvenc, qsv, libx265) the mapped
-    value replaces the existing entry.  For VideoToolbox / VAAPI we only
-    touch the -realtime / -prio_speed / -spatial_aq flags.
-    """
-    import copy
-    profile = copy.deepcopy(profile)
-    codec = profile.get('codec', '')
-
-    # Determine encoder family from codec name
-    encoder_family = None
-    for family in ENCODING_PRESET_MAP:
-        if family in codec or codec.startswith(family.replace('_', '_')):
-            encoder_family = family
-            break
-    # Special case: hevc_nvenc → nvenc family
-    if codec == 'hevc_nvenc':
-        encoder_family = 'nvenc'
-    elif codec == 'hevc_qsv':
-        encoder_family = 'qsv'
-    elif codec == 'libx265':
-        encoder_family = 'libx265'
-    elif codec == 'av1_nvenc':
-        encoder_family = 'av1_nvenc'
-    elif codec == 'libsvtav1':
-        encoder_family = 'libsvtav1'
-
-    preset_map = ENCODING_PRESET_MAP.get(encoder_family) if encoder_family else None
-    target_preset = preset_map.get(preset, 'medium') if preset_map else None
-
-    args = profile.get('encoder_args', [])
-
-    if target_preset:
-        # Replace or inject -preset VALUE
-        if '-preset' in args:
-            idx = args.index('-preset')
-            args[idx + 1] = target_preset
-        else:
-            args = ['-preset', target_preset] + args
-    elif codec in ('hevc_videotoolbox', 'av1_videotoolbox', 'hevc_vaapi'):
-        # VideoToolbox / VAAPI: use -realtime as speed proxy
-        realtime_val = '1' if preset == 'fast' else '0'
-        _set_flag(args, '-realtime', realtime_val)
-        if codec == 'hevc_videotoolbox':
-            if preset == 'fast':
-                _set_flag(args, '-prio_speed', '1')
-                _set_flag(args, '-spatial_aq', '0')
-            else:
-                _set_flag(args, '-prio_speed', '0')
-                _set_flag(args, '-spatial_aq', '1')
-        # VAAPI only: use -compression_level for fine-tuning
-        if codec == 'hevc_vaapi' and '-compression_level' in args:
-            level_val = '32' if preset == 'fast' else ('20' if preset == 'best' else '24')
-            idx = args.index('-compression_level')
-            args[idx + 1] = level_val
-
-    profile['encoder_args'] = args
-    return profile
-
-
 # --- COLORS ---
 G = '\033[0;32m'
 BG = '\033[1;32m'
@@ -324,6 +162,50 @@ batch_stats = {
     'total_saved_bytes': 0,
     'total_time': 0
 }
+
+@dataclass
+class EncodeResult:
+    """Structured outcome for a single file encode (mirrors `last_encode_result`)."""
+    filename: Optional[str] = None
+    input_path: Optional[str] = None
+    output_path: Optional[str] = None
+    status: Optional[str] = None
+    quality: Optional[int] = None
+    ssim: Optional[float] = None
+    saved_pct: Optional[float] = None
+    saved_bytes: Optional[int] = None
+    duration: float = 0
+    reason: Optional[str] = None
+    height: Optional[int] = None
+    source_kbps: Optional[float] = None
+    size_mb: Optional[float] = None
+    dropped: Optional[list] = None
+    dolby_vision: Optional[dict] = None
+    edits: Optional[dict] = None
+
+    def to_dict(self) -> dict:
+        return {
+            'filename': self.filename,
+            'input_path': self.input_path,
+            'output_path': self.output_path,
+            'status': self.status,
+            'quality': self.quality,
+            'ssim': self.ssim,
+            'saved_pct': self.saved_pct,
+            'saved_bytes': self.saved_bytes,
+            'duration': self.duration,
+            'reason': self.reason,
+            'height': self.height,
+            'source_kbps': self.source_kbps,
+            'size_mb': self.size_mb,
+            'dropped': self.dropped,
+            'dolby_vision': self.dolby_vision,
+            'edits': self.edits,
+        }
+
+    def apply_to(self, target: dict) -> None:
+        target.update(self.to_dict())
+
 
 # --- LAST ENCODE RESULT (for logging) ---
 last_encode_result = {
@@ -348,41 +230,10 @@ last_encode_result = {
 
 def detect_encoder() -> str:
     """Auto-detect the best available encoder based on platform and hardware."""
-    # Attempt to use the unified hardware encoder detection
-    if HW_DETECT_AVAILABLE:
-        encoder = detect_hevc_optimizer_encoder()
-        if encoder == 'libx265':
-            print(f"{R}No hardware encoder detected. Using software encoder (slower).{NC}")
-        return encoder
-
-    # --- FALLBACK if running completely isolated ---
-    if sys.platform == 'darwin':
-        return 'videotoolbox'
-
-    # Query ffmpeg encoder list once for all non-macOS platforms
-    encoders_stdout = ""
-    try:
-        result = subprocess.run(
-            ['ffmpeg', '-hide_banner', '-encoders'],
-            capture_output=True, text=True, timeout=5
-        )
-        encoders_stdout = result.stdout
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass
-
-    if 'hevc_nvenc' in encoders_stdout:
-        return 'nvenc'
-    if 'hevc_qsv' in encoders_stdout:
-        return 'qsv'
-    if 'hevc_vaapi' in encoders_stdout:
-        # Prefer renderD128 for headless; card0 is a reasonable fallback
-        if os.path.exists("/dev/dri/renderD128") or os.path.exists("/dev/dri/card0"):
-            return 'vaapi'
-    if 'hevc_videotoolbox' in encoders_stdout:
-        return 'videotoolbox'
-
-    print(f"{R}No hardware encoder detected. Using software encoder (slower).{NC}")
-    return 'libx265'
+    encoder = detect_hevc_optimizer_encoder()
+    if encoder == 'libx265':
+        print(f"{R}No hardware encoder detected. Using software encoder (slower).{NC}")
+    return encoder
 
 def get_video_info(file_path: Path) -> Optional[Dict[str, Any]]:
     """Get video duration and stream info using ffprobe."""
@@ -392,7 +243,7 @@ def get_video_info(file_path: Path) -> Optional[Dict[str, Any]]:
         '-of', 'json', str(file_path)
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
         data = json.loads(result.stdout)
 
         duration = float(data.get('format', {}).get('duration', 0))
@@ -404,21 +255,7 @@ def get_video_info(file_path: Path) -> Optional[Dict[str, Any]]:
         fps = video_stream.get('r_frame_rate', '0/0')
 
         # Determine rotation (from side_data or stream tags)
-        rotation = 0
-        for sd in video_stream.get('side_data_list', []):
-            if 'rotation' in sd:
-                try:
-                    rotation = int(float(sd['rotation']))
-                    break
-                except (ValueError, TypeError):
-                    pass
-        if not rotation:
-            rot_tag = video_stream.get('tags', {}).get('rotate')
-            if rot_tag:
-                try:
-                    rotation = int(float(rot_tag))
-                except (ValueError, TypeError):
-                    pass
+        rotation = extract_stream_rotation(video_stream)
 
         # Normalize rotation angle to [0, 360)
         norm_rotation = abs(rotation) % 360
@@ -443,7 +280,7 @@ def get_video_info(file_path: Path) -> Optional[Dict[str, Any]]:
             'color_primaries': video_stream.get('color_primaries', ''),
             'rotation': rotation,
         }
-    except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError, OSError) as e:
+    except (subprocess.SubprocessError, json.JSONDecodeError, ValueError, OSError) as e:
         print(f"{R}Error probing {file_path}: {e}{NC}")
         return None
 
@@ -474,16 +311,41 @@ def verify_output_integrity(path: Path, expected_duration: float, tolerance: flo
                     if st.get('codec_type') == 'audio')
         if found < expected_audio:
             return (False, f"audio tracks missing: {found} of {expected_audio}")
+    decode = None
     try:
-        decode = subprocess.run(
+        decode = subprocess.Popen(
             ['ffmpeg', '-v', 'error', '-xerror', '-i', str(path),
-             '-an', '-sn', '-f', 'null', '-'],
-            capture_output=True, text=True, timeout=1800,
+             '-an', '-sn', '-f', 'null', '-progress', 'pipe:1', '-nostats', '-'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
+        stderr_thread, stderr_chunks = drain_pipe_async(decode.stderr)
+        last_pct = -5
+        total_us = expected_duration * 1_000_000 if expected_duration > 0 else 0.0
+        for line in decode.stdout:
+            if total_us > 0 and line.startswith('out_time_us='):
+                val = line.split('=', 1)[1].strip()
+                if val != 'N/A':
+                    try:
+                        pct = min(99, max(0, int(int(val) * 100 / total_us)))
+                        if (last_pct < 0 and pct > 0) or pct - last_pct >= 5:
+                            last_pct = pct
+                            print(f" -> Verifying integrity... {pct}%", flush=True)
+                    except ValueError:
+                        pass
+        decode.wait(timeout=1800)
+        stderr_text = finish_pipe_drain(stderr_thread, stderr_chunks)
+    except KeyboardInterrupt:
+        if decode is not None and decode.poll() is None:
+            stop_encoder(decode)
+        raise
+    except subprocess.TimeoutExpired:
+        if decode is not None:
+            stop_encoder(decode)
+        return (False, "decode check timed out")
     except (subprocess.SubprocessError, OSError) as e:
         return (False, f"decode check failed to run: {e}")
     if decode.returncode != 0:
-        return (False, f"decode errors: {decode.stderr.strip()[:200]}")
+        return (False, f"decode errors: {stderr_text.strip()[:200]}")
     return (True, "ok")
 
 
@@ -496,23 +358,6 @@ def stop_encoder(process) -> None:
     """
     process.kill()
     process.wait()
-
-
-def discard_abort_leftovers(input_path: Path, is_interactive: bool, ask=None) -> None:
-    """Clean up after an abort that struck outside an encode pass.
-
-    A pass cleans up its own interruption, but a cancel can also land in the
-    pre-search, a quality check or between two passes. The file's finished
-    passes are then still on disk; same rule as inside a pass applies.
-    """
-    stagings = sorted(input_path.parent.glob(f"{input_path.stem}_opt._staging_q*.mp4"))
-    if keep_stagings_after_abort(stagings, is_interactive, ask):
-        return
-    for staging in stagings:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
 
 
 def meets_quality_targets(saved_pct: float, ssim: float, min_quality: float = MIN_QUALITY) -> bool:
@@ -547,25 +392,6 @@ def downscale_bitrate_scale(scale_height, source_height) -> float:
     return scale_height / source_height
 
 
-def keep_stagings_after_abort(stagings: list, is_interactive: bool, ask=None) -> bool:
-    """Whether an interrupted run should leave its finished passes on disk.
-
-    Only ever asked when someone is at the terminal to answer: an unattended
-    script that dies should leave the folder as it found it, not scatter
-    hundreds of megabytes of staging files nobody expects. No answer — closed
-    stdin, a second Ctrl-C — means clean up.
-    """
-    if not stagings or not is_interactive:
-        return False
-    print(f"{Y}   {len(stagings)} finished pass(es) on disk. "
-          f"Keep them so the next run can reuse them? [j/N]: {NC}", end='', flush=True)
-    try:
-        answer = (ask or input)()
-    except (EOFError, KeyboardInterrupt):
-        return False
-    return str(answer).strip().lower() in ('j', 'y')
-
-
 def reusable_staging(path: Path, expected_duration: float,
                      expected_audio: Optional[int] = None) -> bool:
     """Whether a leftover staging file is a finished pass worth reusing.
@@ -594,7 +420,7 @@ def promote_staging(staging: Path, output_path: Path, expected_duration: float,
     Returns False (staging deleted) if the file fails integrity checks —
     the original must never be replaced by a corrupt encode.
     """
-    print(f" {Y}-> Verifying output integrity...{NC}", end='', flush=True)
+    print(f" {Y}-> Verifying output integrity...{NC}", flush=True)
     ok, reason = verify_output_integrity(staging, expected_duration,
                                          expected_audio=expected_audio)
     if not ok:
@@ -609,19 +435,6 @@ def promote_staging(staging: Path, output_path: Path, expected_duration: float,
     staging.rename(output_path)
     return True
 
-
-def parse_time_to_seconds(time_str: Optional[str]) -> float:
-    """Convert time string (HH:MM:SS or SS) to seconds."""
-    if not time_str:
-        return 0.0
-    try:
-        if ':' in str(time_str):
-            t = datetime.strptime(str(time_str), "%H:%M:%S")
-            delta = timedelta(hours=t.hour, minutes=t.minute, seconds=t.second)
-            return delta.total_seconds()
-        return float(time_str)
-    except (ValueError, TypeError):
-        return 0.0
 
 def _detect_quality_filter() -> str:
     """Detect best available quality metric filter: MS-SSIM if available, else SSIM."""
@@ -845,6 +658,7 @@ def analyze_packet_hotspots(input_path, bucket_len: float = 5.0) -> dict:
         '-of', 'csv=p=0', str(input_path)
     ]
     buckets: dict = {}
+    process = None
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         assert process.stdout is not None
@@ -860,26 +674,33 @@ def analyze_packet_hotspots(input_path, bucket_len: float = 5.0) -> dict:
             bucket = int(pts / bucket_len)
             buckets[bucket] = buckets.get(bucket, 0) + size
         process.wait(timeout=120)
+    except KeyboardInterrupt:
+        if process is not None and process.poll() is None:
+            stop_encoder(process)
+        raise
     except (subprocess.SubprocessError, OSError, ValueError):
+        if process is not None and process.poll() is None:
+            stop_encoder(process)
         return {}
     return buckets
 
 
-def measure_loudness(input_path, audio_mode):
+_ORIG_ANALYZE_PACKET_HOTSPOTS = analyze_packet_hotspots
+
+
+def measure_loudness(input_path, audio_mode, audio_stream_idx: int = 0):
     """First loudnorm pass: measure the source loudness (audio-only, fast).
 
     The measurement is reused across all encode passes of this file, enabling
     linear (transparent) normalization instead of dynamic mode. Returns the
     measurement dict or None (caller falls back to single-pass dynamic).
     """
-    if not OPTIMIZER_UTILS_AVAILABLE:
-        return None
     chain = build_audio_filter_chain(audio_mode)
     if chain is None:
         return None
     cmd = [
         'ffmpeg', '-hide_banner', '-nostats',
-        '-i', str(input_path), '-map', '0:a:0',
+        '-i', str(input_path), '-map', f'0:a:{audio_stream_idx}',
         '-af', f'{chain}:print_format=json',
         '-f', 'null', '-'
     ]
@@ -902,250 +723,23 @@ def measure_loudness(input_path, audio_mode):
     return None
 
 
-# Halving 60 fps does not halve the bitrate a quality level needs: what
-# changes between the frames that are left is larger. On a 4K 60 fps iPhone
-# clip the halved encode came out at 0.75x the full-rate one; the ladder aims
-# a little lower so the search can find that.
-HALF_FPS_BITRATE = 0.65
-# What scan.py expects of the halved file, from the same clip.
-HALF_FPS_SIZE = 0.75
-
-
-@dataclass(frozen=True)
-class EditRequest:
-    """What was asked for on the command line, before the source is known."""
-    half_fps: bool = False
-    crop_bars: bool = False
-    mute: bool = False
-
-
-@dataclass(frozen=True)
-class Edits:
-    """What the encode changes besides quality, settled for one source.
-
-    fps: output frame rate as an ffmpeg rate ("30000/1001"), when 50/60 fps
-        footage is halved. crop: "w:h:x:y" of the picture without its black
-        bars. mute: no audio in the output.
-    """
-    fps: Optional[str] = None
-    crop: Optional[str] = None
-    mute: bool = False
-
-    def video_prefix(self) -> str:
-        """Filters that run before the profile's own chain (and the SSIM reference's)."""
-        steps = []
-        if self.crop:
-            steps.append(f"crop={self.crop}")
-        if self.fps:
-            steps.append(f"fps={self.fps}")
-        return ",".join(steps)
-
-    def fps_value(self) -> Optional[float]:
-        if not self.fps:
-            return None
-        n, _, d = self.fps.partition('/')
-        return float(n) / float(d or 1)
-
-
-def can_halve_fps(fps) -> bool:
-    """48/50/60 fps: frames to spare. Slow motion (100 fps and up) has none."""
-    return bool(fps) and 45 <= float(fps) < 100
-
-
-def half_frame_rate(info: dict) -> Optional[str]:
-    """Half of a 48/50/60 fps source's rate, or None.
-
-    Slow-motion footage (100 fps and up) is left alone: its frames are the
-    slow motion. 30 fps and below have nothing to spare.
-    """
-    frac = info.get('fps_frac')
-    if not frac:
-        return None
-    n, _, d = frac.partition('/')
-    try:
-        num, den = int(n), int(d or 1)
-    except ValueError:
-        return None
-    if den <= 0 or not can_halve_fps(num / den):
-        return None
-    return f"{num}/{den * 2}"
-
-
-CROPDETECT_RE = re.compile(r"crop=(-?\d+):(-?\d+):(-?\d+):(-?\d+)")
-
-
-def bars_crop(found: list, width: int, height: int) -> Optional[str]:
-    """One crop from cropdetect's verdicts at several points, or None.
-
-    The union of what each point kept, so a dark scene that looks like
-    "all bars" cannot cut into the picture elsewhere; and only when every
-    point saw bars of at least 2 % — a few rows of noise are not bars.
-    """
-    valid = [(w, h, x, y) for w, h, x, y in found if w > 0 and h > 0]
-    if len(valid) < 3 or len(valid) < len(found):
-        return None
-    x0 = min(x for _, _, x, _ in valid)
-    y0 = min(y for _, _, _, y in valid)
-    x1 = max(x + w for w, _, x, _ in valid)
-    y1 = max(y + h for _, h, _, y in valid)
-    w, h = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
-    if w * h < width * height * 0.5:
-        return None  # more than half "bars": a dark video, not a letterbox
-    if w > width * 0.98 and h > height * 0.98:
-        return None
-    return f"{w}:{h}:{x0}:{y0}"
-
-
-_CROPDETECT_AVAILABLE: Optional[bool] = None
-
-
-def _has_cropdetect() -> bool:
-    """Whether the active FFmpeg build includes the GPL cropdetect filter."""
-    global _CROPDETECT_AVAILABLE
-    if _CROPDETECT_AVAILABLE is not None:
-        return _CROPDETECT_AVAILABLE
-    try:
-        result = subprocess.run(
-            ['ffmpeg', '-hide_banner', '-filters'],
-            capture_output=True, text=True, timeout=5
-        )
-        _CROPDETECT_AVAILABLE = bool(re.search(r'\bcropdetect\b', result.stdout))
-    except (subprocess.SubprocessError, FileNotFoundError, OSError):
-        _CROPDETECT_AVAILABLE = False
-    return _CROPDETECT_AVAILABLE
-
-
-def luma_frame_bbox(frame: bytes, width: int, height: int,
-                    limit: int = 24) -> Optional[Tuple[int, int, int, int]]:
-    """Find the active picture rectangle `(w, h, x, y)` in a raw 8-bit luma frame."""
-    if width < 2 or height < 2 or len(frame) < width * height:
-        return None
-    row_thresh = limit * width
-    y0 = 0
-    while y0 < height and sum(frame[y0 * width:(y0 + 1) * width]) <= row_thresh:
-        y0 += 1
-    if y0 >= height:
-        return None
-    y1 = height
-    while y1 > y0 + 1 and sum(frame[(y1 - 1) * width:y1 * width]) <= row_thresh:
-        y1 -= 1
-
-    col_thresh = limit * (y1 - y0)
-    mv = memoryview(frame)
-    start_off = y0 * width
-    end_off = y1 * width
-    x0 = 0
-    while x0 < width and sum(mv[start_off + x0:end_off:width]) <= col_thresh:
-        x0 += 1
-    x1 = width
-    while x1 > x0 + 1 and sum(mv[start_off + (x1 - 1):end_off:width]) <= col_thresh:
-        x1 -= 1
-
-    even_x0 = (x0 + 1) & ~1 if x0 > 0 else 0
-    even_y0 = (y0 + 1) & ~1 if y0 > 0 else 0
-    even_x1 = x1 & ~1
-    even_y1 = y1 & ~1
-    w = even_x1 - even_x0
-    h = even_y1 - even_y0
-    if w <= 0 or h <= 0:
-        return None
-    return (w, h, even_x0, even_y0)
-
-
-def detect_black_bars_luma(path, width: int, height: int, start: float = 0.0,
-                           length: float = 0.0, points: int = 5) -> Optional[str]:
-    """LGPL-compatible black-bar detector using `scale` + `format=gray` rawvideo frames."""
-    if width < 2 or height < 2 or length <= 2:
-        return None
-    pw = min(640, width) & ~1
-    ph = max(2, int(round(height * pw / width)) & ~1)
-    expected = pw * ph
-    found = []
-    for i in range(points):
-        t = start + length * (i + 0.5) / points
-        try:
-            r = subprocess.run(
-                ['ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-ss', f'{t:.3f}',
-                 '-i', str(path), '-frames:v', '1', '-an',
-                 '-vf', f'scale={pw}:{ph}:flags=fast_bilinear,format=gray',
-                 '-f', 'rawvideo', '-'],
-                capture_output=True, timeout=120)
-        except (subprocess.SubprocessError, OSError):
-            continue
-        if r.returncode != 0 or len(r.stdout) < expected:
-            continue
-        box = luma_frame_bbox(r.stdout[:expected], pw, ph)
-        if not box:
-            continue
-        bw, bh, bx, by = box
-        sx, sy = width / pw, height / ph
-        rx = min(width - 2, ((int(round(bx * sx)) + 1) & ~1) if bx > 0 else 0)
-        ry = min(height - 2, ((int(round(by * sy)) + 1) & ~1) if by > 0 else 0)
-        rx1 = max(rx + 2, min(width, int(round((bx + bw) * sx)) & ~1))
-        ry1 = max(ry + 2, min(height, int(round((by + bh) * sy)) & ~1))
-        rw = (rx1 - rx) & ~1
-        rh = (ry1 - ry) & ~1
-        if rw > 0 and rh > 0:
-            found.append((rw, rh, rx, ry))
-    return bars_crop(found, width, height)
-
-
 def detect_black_bars(path, info: dict, start: float = 0.0, length: Optional[float] = None,
                       points: int = 5) -> Optional[str]:
     """Black bars around the picture (letterbox, pillarbox) as a crop, or None."""
-    length = length if length is not None else info.get('duration') or 0
-    if length <= 2:
-        return None
-    width = info.get('width') or 0
-    height = info.get('height') or 0
-    if not _has_cropdetect():
-        return detect_black_bars_luma(path, width, height, start, length, points)
-    found = []
-    for i in range(points):
-        t = start + length * (i + 0.5) / points
-        r = subprocess.run(
-            ['ffmpeg', '-hide_banner', '-nostdin', '-ss', f'{t:.3f}', '-i', str(path),
-             '-frames:v', '12', '-an', '-vf', 'cropdetect=limit=24:round=2:reset=0',
-             '-f', 'null', '-'],
-            capture_output=True, text=True, timeout=120)
-        hits = CROPDETECT_RE.findall(r.stderr)
-        if hits:
-            found.append(tuple(int(v) for v in hits[-1]))
-    return bars_crop(found, width, height)
+    return _detect_black_bars(
+        path, info, start, length, points,
+        has_cropdetect_fn=_has_cropdetect,
+        luma_detect_fn=detect_black_bars_luma,
+    )
 
 
 def settle_edits(request: Optional[EditRequest], info: dict, path, profile,
                  start: float = 0.0, length: Optional[float] = None) -> Edits:
     """Turn the request into what this source gets, saying what was left out."""
-    if request is None:
-        return Edits()
-    fps = None
-    if request.half_fps:
-        fps = half_frame_rate(info)
-        if fps is None:
-            print(f"{Y}Frame rate kept:{NC} {info.get('fps')} fps has nothing to halve")
-        else:
-            print(f"{Y}Frame rate:{NC} {info.get('fps')} → {Edits(fps=fps).fps_value():g} fps")
-    crop = None
-    if request.crop_bars:
-        if '-hwaccel_output_format' in profile.get('hwaccel_input', []):
-            print(f"{Y}Bars kept:{NC} this encoder decodes on the GPU, where crop does not run")
-        else:
-            crop = detect_black_bars(path, info, start, length)
-            print(f"{Y}Black bars:{NC} " + (f"cropped to {crop.split(':')[0]}x{crop.split(':')[1]}"
-                                            if crop else "none found"))
-    if request.mute:
-        print(f"{Y}Audio:{NC} removed")
-    return Edits(fps=fps, crop=crop, mute=request.mute)
-
-
-def edits_bitrate_scale(edits: Edits, info: dict) -> float:
-    """How much of the source bitrate the edited picture still needs."""
-    scale = HALF_FPS_BITRATE if edits.fps else 1.0
-    if edits.crop and info.get('width') and info.get('height'):
-        w, h = (int(v) for v in edits.crop.split(':')[:2])
-        scale *= (w * h) / (info['width'] * info['height'])
-    return scale
+    return _settle_edits(
+        request, info, path, profile, start, length,
+        detect_bars_fn=detect_black_bars,
+    )
 
 
 def apply_scale_to_filter(video_filter: str, target_height: int) -> str:
@@ -1320,8 +914,17 @@ def build_ffmpeg_command(input_path, output_path, profile, quality_value, copy_a
         # SVT-AV1 crashes when combining -crf (rc=0) with -b:v unless specifically configured.
         # It relies entirely on CRF + maxrate to cap sizes accurately.
         is_svtav1 = profile.get('codec') == 'libsvtav1'
+        svtav1_cbr = bool(is_svtav1 and target_bitrate_kbps and target_bitrate_kbps > 0 and quality_value == 0)
 
-        if is_svtav1 or not (target_bitrate_kbps and target_bitrate_kbps > 0):
+        if svtav1_cbr:
+            tbr = int(target_bitrate_kbps)
+            if '-svtav1-params' in cmd:
+                idx = cmd.index('-svtav1-params')
+                if idx + 1 < len(cmd):
+                    cmd[idx + 1] = f"{cmd[idx + 1]}:rc=1:tbr={tbr}"
+            else:
+                cmd.extend(['-svtav1-params', f'rc=1:tbr={tbr}'])
+        elif is_svtav1 or not (target_bitrate_kbps and target_bitrate_kbps > 0):
             cmd.extend([profile['quality_flag'], str(quality_value)])
 
         video_filter = profile['video_filter']
@@ -1333,7 +936,7 @@ def build_ffmpeg_command(input_path, output_path, profile, quality_value, copy_a
 
         # Bitrate-controlled VBR: -b:v sets the average target, -maxrate caps the peak.
         # This is the PRIMARY size control mechanism when target_bitrate_kbps is set.
-        if target_bitrate_kbps and target_bitrate_kbps > 0 and not is_svtav1:
+        if target_bitrate_kbps and target_bitrate_kbps > 0 and (not is_svtav1 or svtav1_cbr):
             cmd.extend(['-b:v', f'{int(target_bitrate_kbps)}k'])
 
         # Peak limiter: caps instantaneous bitrate spikes above the target average.
@@ -1439,8 +1042,15 @@ def extract_probe_clip(input_path, sample_starts, segment_sec, work_dir):
             if r.returncode != 0 or not seg.exists() or seg.stat().st_size == 0:
                 return None
             segments.append(seg)
+        concat_lines = []
+        for s in segments:
+            raw = s.as_posix()
+            if '\n' in raw or '\r' in raw:
+                raise ValueError(f"Invalid newline in concat path: {raw!r}")
+            escaped = raw.replace("'", "'\\''")
+            concat_lines.append(f"file '{escaped}'\n")
         concat_list = work_dir / "_probe_list.txt"
-        concat_list.write_text("".join(f"file '{s.as_posix()}'\n" for s in segments))
+        concat_list.write_text("".join(concat_lines), encoding="utf-8")
         probe = work_dir / "_probe.mp4"
         r = subprocess.run(
             ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', str(concat_list),
@@ -1605,7 +1215,11 @@ def make_preview(input_path, profile, out_dir, audio_mode='enhanced', ss=None, t
     source = out_dir / "source.mp4"
     segment.replace(source)
     for leftover in out_dir.glob("_probe*"):
-        leftover.unlink()
+        try:
+            if leftover.is_file() or leftover.is_symlink():
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     idx = nearest_quality_index(plan.quality_values, quality)
     target_kbps = plan.bitrate_values[idx] if plan.bitrate_values else None
@@ -1631,90 +1245,13 @@ def make_preview(input_path, profile, out_dir, audio_mode='enhanced', ss=None, t
         'target': target,
         'saved_pct': round(100 - preview.stat().st_size * 100 / max(source.stat().st_size, 1), 1),
         'start': round(start, 3),
+        'crop': plan.edits.crop if plan.edits else None,
         'source': str(source.resolve()),
         'preview': str(preview.resolve()),
     }
     (out_dir / "preview.json").write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(f"{G}Preview:{NC} Q={quality} | SSIM {ssim:.4f} | {result['preview']}")
     return result
-
-
-def should_replace(replace: bool, video_mode: str, is_trim: bool) -> bool:
-    """Whether this run may put its result in the source's place.
-
-    Only a plain re-encode produces the same video in a smaller file. A trim
-    is an excerpt and copy mode exists to produce a second file — replacing
-    the source with either destroys what was not in the output.
-    """
-    return bool(replace) and video_mode == 'compress' and not is_trim
-
-
-def plan_replacement(original: Path) -> Tuple[Optional[Path], Optional[str]]:
-    """Where the finished encode would live if it replaced its source.
-
-    The output is always mp4, so a `.mov` source is replaced by a `.mp4` file
-    of the same stem. Returns (None, reason) when that name is already taken
-    by a different file — `IMG_1438.mov` and `IMG_1438.mp4` side by side are
-    two different videos, and replacing one must not destroy the other.
-    """
-    original = Path(original)
-    target = original.with_suffix('.mp4')
-    if target != original and target.exists():
-        return (None, f"{target.name} already exists and is a different file")
-    return (target, None)
-
-
-def trash_root_for(path: Path) -> Optional[Path]:
-    """The trash directory that serves this file's volume, or None.
-
-    Files on the home volume go to ~/.Trash; files elsewhere go to that
-    volume's own .Trashes/<uid>, which is what the Finder uses too. Both are a
-    rename away, so moving a large file costs nothing — copying it across a
-    volume boundary to ~/.Trash would take minutes for a 4K source.
-    """
-    home_trash = Path.home() / '.Trash'
-    try:
-        if not home_trash.is_dir():
-            return None
-        if path.stat().st_dev == home_trash.stat().st_dev:
-            return home_trash
-    except OSError:
-        return None
-    # Different volume: walk up to its mount point and use its own trash.
-    try:
-        current = path.resolve()
-        while current != current.parent and current.stat().st_dev == path.stat().st_dev:
-            current = current.parent
-        volume_trash = current / '.Trashes' / str(os.getuid())
-        volume_trash.mkdir(parents=True, exist_ok=True)
-        return volume_trash
-    except OSError:
-        return None
-
-
-def move_to_trash(path: Path, trash_root: Optional[Path] = None) -> Optional[Path]:
-    """Move a file into the trash; return where it landed, or None on failure.
-
-    Done by hand rather than through the Finder: asking the Finder to delete a
-    file reports success even when it bypasses the trash and deletes outright
-    (it does exactly that for files under /private/tmp, among others). A
-    failure here must leave the original in place — "kept" is always a safe
-    outcome, "deleted without a copy" never is.
-    """
-    path = Path(path)
-    root = Path(trash_root) if trash_root is not None else trash_root_for(path)
-    if root is None or not root.is_dir():
-        return None
-    target = root / path.name
-    counter = 1
-    while target.exists():
-        target = root / f"{path.stem} {counter}{path.suffix}"
-        counter += 1
-    try:
-        path.rename(target)
-    except OSError:
-        return None
-    return target
 
 
 def suggested_floor(score: float) -> float:
@@ -1787,6 +1324,7 @@ def run_copy_mode(input_path, output_path, profile, copy_audio, audio_mode,
 
     encode_start = time.time()
     captured_errors = []
+    _announced_finalizing = False
 
     # Start Non-Blocking Reader
     q = queue.Queue()
@@ -1802,8 +1340,12 @@ def run_copy_mode(input_path, output_path, profile, copy_audio, audio_mode,
                 if process.poll() is not None:
                     break
                 # Still running but silent? likely faststart
-                sys.stdout.write(f"\r {G}copy{NC} [Moving Atoms / Finalizing...] ({time.time()-encode_start:.0f}s)    ")
-                sys.stdout.flush()
+                if sys.stdout.isatty():
+                    sys.stdout.write(f"\r {G}copy{NC} [Moving Atoms / Finalizing...] ({time.time()-encode_start:.0f}s)    ")
+                    sys.stdout.flush()
+                elif not _announced_finalizing:
+                    print(f" {G}copy{NC} [Moving Atoms / Finalizing...] ({time.time()-encode_start:.0f}s)", flush=True)
+                    _announced_finalizing = True
                 continue
 
             if not line:
@@ -1903,6 +1445,7 @@ class EncodePlan:
     source_avg_kbps: Any
     q_override: Any
     edits: Any = None
+    has_manual_crop: bool = False
 
 def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
                    audio_mode='enhanced', ss=None, to=None, video_mode='compress',
@@ -1917,6 +1460,7 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     """
     input_path = Path(input_path)
     is_trim = ss is not None or to is not None
+    has_manual_crop = bool(edit_request and edit_request.crop)
     # Absolute: consumers of the result file run from their own working
     # directory, where a relative path points at nothing.
     last_encode_result['input_path'] = str(input_path.resolve())
@@ -1929,16 +1473,6 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     if not input_path.exists():
         return None
 
-    # Skip already marked files (UNLESS trimming is active, then we allow re-processing)
-    if not is_trim and ("NO-OPT" in input_path.name):
-        print(f"{Y}Skipping:{NC} {input_path.name} (NO-OPT marker found)")
-        batch_stats['skipped'] += 1
-        last_encode_result['filename'] = input_path.name
-        last_encode_result['status'] = 'skipped'
-        last_encode_result['reason'] = 'NO-OPT marker found'
-        last_encode_result['duration'] = 0
-        return None
-
     # Determine Output Path
     out_dir = Path(output_dir).expanduser() if output_dir else input_path.parent
     if output_dir:
@@ -1947,8 +1481,8 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
         # "Copy" mode (Passthrough/Trim) -> Use _trim suffix
         suffix = "_trim.mp4"
         output_path = out_dir / f"{input_path.stem}{suffix}"
-    elif is_trim:
-        # Re-encode + Trim -> Use _opt suffix (standard)
+    elif is_trim or has_manual_crop:
+        # Re-encode + Trim/Crop -> Use _opt suffix (standard)
         output_path = input_path.parent / f"{input_path.stem}_opt.mp4"
         if output_dir:
             output_path = out_dir / output_path.name
@@ -1956,17 +1490,6 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
         output_path = input_path.parent / f"{input_path.stem}_opt.mp4"
         if output_dir:
             output_path = out_dir / output_path.name
-
-        # Skip if output already exists (Skip check if trimming)
-        if output_path.exists():
-            print(f"{Y}Skipping:{NC} {input_path.name} (_opt.mp4 already exists)")
-            batch_stats['skipped'] += 1
-            last_encode_result['filename'] = input_path.name
-            last_encode_result['status'] = 'skipped'
-            last_encode_result['reason'] = 'Output file already exists'
-            last_encode_result['duration'] = 0
-            last_encode_result['output_path'] = str(output_path.resolve())
-            return None
 
     last_encode_result['output_path'] = str(output_path.resolve())
 
@@ -2000,32 +1523,58 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
         batch_stats['failed'] += 1
         return None
 
+    # --- EDITS: half frame rate, crop, black bars, no audio ---
+    edits = Edits()
+    if video_mode == 'compress':
+        _edit_start = parse_time_to_seconds(ss) if ss else 0.0
+        _edit_end = min(parse_time_to_seconds(to), info['duration']) if to else info['duration']
+        edits = settle_edits(edit_request, info, input_path, profile,
+                             _edit_start, max(0.0, _edit_end - _edit_start))
+    has_manual_crop = bool(edit_request and edit_request.crop and edits.crop)
+    has_active_edit = bool(edits.crop or edits.fps or edits.mute)
+    last_encode_result['edits'] = ({k: v for k, v in vars(edits).items() if v} or None)
+
+    # Skip already marked files (UNLESS trimming or an edit resolved to something active)
+    if not is_trim and not has_active_edit and ("NO-OPT" in input_path.name):
+        print(f"{Y}Skipping:{NC} {input_path.name} (NO-OPT marker found)")
+        batch_stats['skipped'] += 1
+        last_encode_result['filename'] = input_path.name
+        last_encode_result['status'] = 'skipped'
+        last_encode_result['reason'] = 'NO-OPT marker found'
+        last_encode_result['duration'] = 0
+        return None
+
+    # Skip if output already exists (unless trimming, editing, or copy mode)
+    if video_mode != 'copy' and not is_trim and not has_active_edit and output_path.exists():
+        print(f"{Y}Skipping:{NC} {input_path.name} (_opt.mp4 already exists)")
+        batch_stats['skipped'] += 1
+        last_encode_result['filename'] = input_path.name
+        last_encode_result['status'] = 'skipped'
+        last_encode_result['reason'] = 'Output file already exists'
+        last_encode_result['duration'] = 0
+        last_encode_result['output_path'] = str(output_path.resolve())
+        return None
+
+    crop_dims = crop_dimensions(edits.crop)
+    src_w, src_h = crop_dims if crop_dims else (info['width'], info['height'])
+
     # --- DOWNSCALE REQUEST ---
     # Only ever downscale: upscaling would grow the file and invent detail.
     scaled_size = None
     if scale_height and video_mode == 'compress':
-        scaled_size = downscaled_size(info['width'], info['height'], scale_height)
+        scaled_size = downscaled_size(src_w, src_h, scale_height)
         if scaled_size is None:
-            print(f"{Y}Scale ignored:{NC} source {info['width']}x{info['height']} is already "
+            print(f"{Y}Scale ignored:{NC} source {src_w}x{src_h} is already "
                   f"{scale_height}p or smaller (no upscaling)")
             scale_height = None
         else:
-            print(f"{Y}Downscale:{NC} {info['width']}x{info['height']} → "
+            print(f"{Y}Downscale:{NC} {src_w}x{src_h} → "
                   f"{scaled_size[0]}x{scaled_size[1]} (Seitenverhältnis bleibt erhalten)")
     elif scale_height:
         scale_height = None  # copy mode never re-encodes
 
-    # --- EDITS: half frame rate, black bars, no audio ---
-    edits = Edits()
-    if video_mode == 'compress':
-        _edit_start = parse_time_to_seconds(ss) if ss else 0.0
-        _edit_end = parse_time_to_seconds(to) if to else info['duration']
-        edits = settle_edits(edit_request, info, input_path, profile,
-                             _edit_start, max(0.0, _edit_end - _edit_start))
-    last_encode_result['edits'] = ({k: v for k, v in vars(edits).items() if v} or None)
-
     # Height the output will actually have — history buckets key on this.
-    effective_height = scaled_size[1] if scaled_size else info['height']
+    effective_height = scaled_size[1] if scaled_size else src_h
     last_encode_result['height'] = effective_height
     last_encode_result['source_kbps'] = (size_before * 8) / (info['duration'] * 1000)
     last_encode_result['size_mb'] = size_before / (1024 * 1024)
@@ -2036,9 +1585,9 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # MIN_SAVINGS no matter which quality level we try — the binary search would
     # just prove that the slow way, one full encode per pass.
     # Skipped when the user overrode quality, asked for a downscale (changes the
-    # math entirely), is trimming, or passed --force.
-    if (ADVISOR_AVAILABLE and video_mode == 'compress' and not is_trim
-            and not scale_height and q_override is None and not force):
+    # math entirely), is trimming, cropping, or passed --force.
+    if (video_mode == 'compress' and not is_trim
+            and not edits.crop and not scale_height and q_override is None and not force):
         _pf = estimate_savings_pct(
             last_encode_result['source_kbps'], info['height'] or 0,
             float(info.get('fps') or 0.0), info.get('codec') or '',
@@ -2060,7 +1609,7 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # --- HDR / 10-BIT SAFETY ---
     # Stamping BT.709 tags onto BT.2020/PQ content washes out colors. Encode
     # 10-bit with passthrough tags where the encoder supports it, skip otherwise.
-    if OPTIMIZER_UTILS_AVAILABLE and video_mode == 'compress' and is_hdr_or_10bit(info):
+    if video_mode == 'compress' and is_hdr_or_10bit(info):
         hdr_profile = apply_hdr_adjustments(profile, info)
         if hdr_profile is None:
             reason = f"HDR/10-bit source not supported by {profile.get('codec', '?')} — kept original"
@@ -2111,13 +1660,26 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # counted as a loss.
     expected_audio_tracks = sum(1 for a in _stream_map if a.startswith('0:a:'))
 
-    # --- BITRATE ANALYSIS for maxrate caps ---
+    # --- BITRATE ANALYSIS & HOTSPOT SCAN (single ffprobe packet pass when possible) ---
     maxrate_kbps = None
     bufsize_kbps = None
-    if BITRATE_ANALYZER_AVAILABLE and video_mode == 'compress':
+    hotspot_buckets: Optional[dict] = None
+    _need_hotspots = not is_trim and video_mode == 'compress'
+    _use_single_pass = (
+        video_mode == 'compress'
+        and _need_hotspots
+        and analyze_bitrate is _ORIG_ANALYZE_BITRATE
+        and analyze_packet_hotspots is _ORIG_ANALYZE_PACKET_HOTSPOTS
+    )
+    if video_mode == 'compress':
         try:
-            bitrate_profile = analyze_bitrate(str(input_path))
-            if bitrate_profile.max_bitrate_kbps > 0:
+            if _use_single_pass:
+                bitrate_profile, hotspot_buckets = scan_bitrate_and_hotspots(
+                    str(input_path), info=info, stop_fn=stop_encoder
+                )
+            else:
+                bitrate_profile = analyze_bitrate(str(input_path))
+            if bitrate_profile and bitrate_profile.max_bitrate_kbps > 0:
                 # Use source max bitrate as our ceiling (with 5% safety margin)
                 maxrate_kbps = bitrate_profile.max_bitrate_kbps * 0.95
                 # Bufsize for VBR smoothing - larger for variable content
@@ -2134,6 +1696,8 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # Calculate Trim Duration and Projected Size
     trim_start_sec = parse_time_to_seconds(ss)
     trim_end_sec = parse_time_to_seconds(to)
+    if trim_end_sec > 0:
+        trim_end_sec = min(trim_end_sec, info['duration'])
 
     start_offset = trim_start_sec # Original starts at this offset
 
@@ -2192,9 +1756,14 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # --- TWO-PASS LOUDNORM: measure once per file, reuse across all passes ---
     # (Trims skip this: the measurement window would differ from the encode.)
     loudnorm_measured = None
-    if (video_mode == 'compress' and not copy_audio and not is_trim
-            and audio_mode in ('moderate', 'enhanced')):
-        loudnorm_measured = measure_loudness(input_path, audio_mode)
+    _mapped_audio = [a for a in _stream_map if a.startswith('0:a:')]
+    if (video_mode == 'compress' and not copy_audio and not edits.mute and not is_trim
+            and _mapped_audio and audio_mode in ('moderate', 'enhanced')):
+        try:
+            _first_audio_idx = int(_mapped_audio[0].split(':')[-1])
+        except ValueError:
+            _first_audio_idx = 0
+        loudnorm_measured = measure_loudness(input_path, audio_mode, audio_stream_idx=_first_audio_idx)
 
     # Duration the finished output must have (integrity check before replace)
     expected_out_duration = trim_duration if is_trim else info['duration']
@@ -2203,9 +1772,11 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # Sample where the bitrate is highest — that's where artifacts show first.
     dur_for_samples = trim_duration if is_trim else info['duration']
     _max_sample_start = max(0.0, dur_for_samples - SAMPLE_DURATION - 0.5)
-    if OPTIMIZER_UTILS_AVAILABLE and not is_trim and video_mode == 'compress':
+    if not is_trim and video_mode == 'compress':
+        if hotspot_buckets is None:
+            hotspot_buckets = analyze_packet_hotspots(input_path)
         sample_starts = select_top_windows(
-            analyze_packet_hotspots(input_path), dur_for_samples,
+            hotspot_buckets, dur_for_samples,
             n=3, window=SAMPLE_DURATION)
         print(f"{Y}Sample Windows:{NC} " + ", ".join(format_time(s) for s in sample_starts) + " (bitrate hotspots)")
     else:
@@ -2241,7 +1812,7 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # When downscaling, the ladder must follow the TARGET resolution. Otherwise every
     # pass aims at source-resolution bitrates for a much smaller frame — the encode
     # passes SSIM trivially and the search leaves most of the savings on the table.
-    _br_scale = downscale_bitrate_scale(scale_height, min(info['width'], info['height']))
+    _br_scale = downscale_bitrate_scale(scale_height, min(src_w, src_h))
     # Fewer frames or a smaller picture need fewer bits for the same quality.
     _br_scale *= edits_bitrate_scale(edits, info)
     if _source_avg_kbps:
@@ -2309,6 +1880,7 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
         # keep the original value would put a bogus Q back in play.
         q_override=q_override,
         edits=edits,
+        has_manual_crop=has_manual_crop,
     )
 
 
@@ -2356,6 +1928,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
     ssim_min = plan.ssim_min
     fallback_floor = plan.fallback_floor
     q_override = plan.q_override
+    has_manual_crop = bool(getattr(plan, 'has_manual_crop', False))
     _source_avg_kbps = plan.source_avg_kbps
     quality_target = min_ssim or MIN_QUALITY
 
@@ -2371,11 +1944,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
                              info, is_trim, trim_duration, progress_callback)
     # Helper: clean up any leftover staging files for current output
     def _cleanup_staging():
-        for f in output_path.parent.glob(f"{output_path.stem}._staging_q*{output_path.suffix}"):
-            try:
-                f.unlink()
-            except OSError:
-                pass
+        cleanup_staging_files(output_path)
 
     def _replace_source_if_asked():
         """Put the finished encode in the source's place, if this run may.
@@ -2385,7 +1954,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
         original goes to the trash, not to unlink(): this is the one step the
         tool cannot undo by itself.
         """
-        if not should_replace(replace, video_mode, is_trim):
+        if not should_replace(replace, video_mode, is_trim, has_crop=has_manual_crop):
             return
         if output_path.parent.resolve() != input_path.parent.resolve():
             return
@@ -2401,6 +1970,11 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
             output_path.rename(target)
         except OSError as e:
             print(f"{R}Replacement failed after trashing the original: {e}{NC}")
+            try:
+                trashed.rename(input_path)
+                print(f"{Y}Rolled back original:{NC} restored {input_path.name}")
+            except OSError as rollback_err:
+                print(f"{R}Could not restore original from {trashed}: {rollback_err}{NC}")
             return
         last_encode_result['output_path'] = str(target.resolve())
         print(f"{G}Replaced:{NC} {input_path.name} → {target.name} "
@@ -2426,7 +2000,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
         """
         size_after = effective_out.stat().st_size
 
-        if size_after >= size_to_compare:
+        if not has_manual_crop and size_after >= size_to_compare:
             print(f" {R}-> File larger ({format_size(size_after)} > {format_size(size_to_compare)}).{NC}")
             if effective_out != output_path and effective_out.exists():
                 effective_out.unlink()
@@ -2436,7 +2010,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
         saved_bytes_pre = size_to_compare - size_after
         saved_pct_pre = saved_bytes_pre * 100 / size_to_compare
         MIN_SAVINGS_FOR_SSIM = 10.0  # Only run SSIM if we saved at least 10%
-        if saved_pct_pre < MIN_SAVINGS_FOR_SSIM:
+        if not has_manual_crop and saved_pct_pre < MIN_SAVINGS_FOR_SSIM:
             print(f" {Y}-> Saved only {saved_pct_pre:.2f}% – skipping SSIM (below {MIN_SAVINGS_FOR_SSIM:.0f}% threshold). Not optimal.{NC}")
             if effective_out != output_path and effective_out.exists():
                 effective_out.unlink()
@@ -2486,7 +2060,8 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
         encode_start = time.time()
         captured_errors = []
         early_abort = False
-        abort_threshold = size_to_compare * EARLY_ABORT_RATIO
+        _announced_finalizing = False
+        abort_threshold = None if has_manual_crop else size_to_compare * EARLY_ABORT_RATIO
         _effective_out_ref = effective_out  # captured for cleanup in inner scope
 
         # Track mid-encode progress for educated quality jump on early abort
@@ -2507,8 +2082,12 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
                 except queue.Empty:
                     if process.poll() is not None:
                         break
-                    sys.stdout.write(f"\r {G}{profile['codec']}{NC} [Moving Atoms / Finalizing...] ({time.time()-encode_start:.0f}s)    ")
-                    sys.stdout.flush()
+                    if sys.stdout.isatty():
+                        sys.stdout.write(f"\r {G}{profile['codec']}{NC} [Moving Atoms / Finalizing...] ({time.time()-encode_start:.0f}s)    ")
+                        sys.stdout.flush()
+                    elif not _announced_finalizing:
+                        print(f" {G}{profile['codec']}{NC} [Moving Atoms / Finalizing...] ({time.time()-encode_start:.0f}s)", flush=True)
+                        _announced_finalizing = True
                     continue
 
                 if not line:
@@ -2518,12 +2097,12 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
                 if line.strip() and not any(k in line for k in ['bitrate=', 'speed=', 'out_time_ms=', 'total_size=', 'frame=']):
                     captured_errors.append(line.strip())
 
-                if 'bitrate=' in line:
-                    cur_stats["bitrate"] = line.split('=')[1].strip()
-                elif 'speed=' in line:
-                    cur_stats["speed"] = line.split('=')[1].strip()
-                elif 'out_time_ms=' in line:
-                    val = line.split('=')[1].strip()
+                if line.startswith('bitrate='):
+                    cur_stats["bitrate"] = line.split('=', 1)[1].strip()
+                elif line.startswith('speed='):
+                    cur_stats["speed"] = line.split('=', 1)[1].strip()
+                elif line.startswith('out_time_ms='):
+                    val = line.split('=', 1)[1].strip()
                     if val != 'N/A':
                         try:
                             ms = int(val)
@@ -2542,10 +2121,10 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
                                     projected_final = _abort_size / encoded_fraction
                                     # Only abort if projection is significantly over target (>10% margin)
                                     # to avoid false positives from bitrate spikes
-                                    if projected_final >= size_to_compare * 1.10:
+                                    if not has_manual_crop and projected_final >= size_to_compare * 1.10:
                                         pct_done = encoded_fraction * 100
                                         print(f"\n {R}-> Projected ~{format_size(int(projected_final))} at {pct_done:.0f}% done (>= target). Aborting early!{NC}")
-                                        process.terminate()
+                                        stop_encoder(process)
                                         _last_out_time_ms = ms
                                         early_abort = True
                                         break
@@ -2570,15 +2149,15 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
                             f"encode Q={quality_val}",
                         )
                         _pending_out_time_ms = None
-                elif 'total_size=' in line:
-                    val = line.split('=')[1].strip()
+                elif line.startswith('total_size='):
+                    val = line.split('=', 1)[1].strip()
                     if val != 'N/A':
                         try:
                             current_size = int(val)
                             _abort_size = current_size
-                            if current_size >= abort_threshold:
+                            if abort_threshold is not None and current_size >= abort_threshold:
                                 print(f"\n {R}-> Size exceeded mid-encode ({format_size(current_size)} >= {format_size(abort_threshold)}). Aborting pass...{NC}")
-                                process.terminate()
+                                stop_encoder(process)
                                 early_abort = True
                                 break
                         except ValueError:
@@ -2627,7 +2206,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
             if effective_out.exists():
                 effective_out.unlink()
             finished = [p for p in output_path.parent.glob(
-                f"{output_path.stem}._staging_q*{output_path.suffix}")]
+                f"{glob.escape(output_path.stem)}._staging_q*{output_path.suffix}")]
             if keep_stagings_after_abort(finished, sys.stdin.isatty()):
                 print(f"{Y}   Kept for the next run: {len(finished)} file(s) "
                       f"next to {output_path.name}{NC}")
@@ -2679,7 +2258,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
 
         # --- PRE-SEARCH: probe Q on a short sample clip, then narrow the ---
         # --- full-encode search to predicted ±1 (usually 1-2 real passes) ---
-        if (presearch and OPTIMIZER_UTILS_AVAILABLE and not is_trim
+        if (presearch and not is_trim
                 and info['duration'] >= PRESEARCH_MIN_DURATION):
             with tempfile.TemporaryDirectory(prefix="videocrunch_probe_") as probe_dir:
                 predicted_q = estimate_optimal_q(
@@ -2707,7 +2286,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
         # past encodes with the same encoder / resolution / bitrate class.
         # Only the first iteration is biased — the search stays correct.
         first_mid = None
-        if OPTIMIZER_UTILS_AVAILABLE and profile.get('_encoder_key'):
+        if profile.get('_encoder_key'):
             _suggested_q = suggest_q_from_history(
                 profile['_encoder_key'], effective_height,
                 last_encode_result['source_kbps'] or 0.0, min_ssim=quality_target)
@@ -2801,7 +2380,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
             # whole file reported as failed.
             # Ranking still PREFERS results clearing SSIM_ACCEPTABLE; the dead
             # zone only wins when nothing better exists.
-            if ssim >= ssim_min and saved_pct > 0:
+            if ssim >= ssim_min and (saved_pct > 0 or has_manual_crop):
                 _rank = (ssim >= SSIM_ACCEPTABLE, saved_pct)
                 _best_rank = ((best_acceptable[2] >= SSIM_ACCEPTABLE, best_acceptable[4])
                               if best_acceptable else None)
@@ -2870,7 +2449,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
 
             file_time = time.time() - file_start_time
             print(f" {BG}>>> SUCCESS! {format_size(saved_bytes)} ({saved_bytes*100/size_to_compare:.1f}%) saved in {format_time(file_time)}.{NC}")
-            batch_stats['total_saved_bytes'] += saved_bytes
+            batch_stats['total_saved_bytes'] += max(0, saved_bytes)
             batch_stats['total_time'] += file_time
             batch_stats['success'] += 1
 
@@ -2976,7 +2555,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
                       f"Saved: {_ba_saved_pct:.1f}% | SSIM: {_ba_ssim:.4f}{NC}")
                 print(f" {BG}>>> SUCCESS (fallback)! {format_size(_ba_saved_bytes)} "
                       f"({_ba_saved_bytes*100/size_to_compare:.1f}%) saved in {format_time(file_time)}.{NC}")
-                batch_stats['total_saved_bytes'] += _ba_saved_bytes
+                batch_stats['total_saved_bytes'] += max(0, _ba_saved_bytes)
                 batch_stats['total_time'] += file_time
                 batch_stats['success'] += 1
                 last_encode_result['filename'] = input_path.name
@@ -3053,7 +2632,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
             _cleanup_staging()
             file_time = time.time() - file_start_time
             print(f" {BG}>>> SUCCESS! {format_size(saved_bytes)} ({saved_bytes*100/size_to_compare:.1f}%) saved in {format_time(file_time)}.{NC}")
-            batch_stats['total_saved_bytes'] += saved_bytes
+            batch_stats['total_saved_bytes'] += max(0, saved_bytes)
             batch_stats['total_time'] += file_time
             batch_stats['success'] += 1
 
@@ -3072,7 +2651,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
             return (True, saved_bytes)
 
         # Not ideal, but worth keeping as a fallback?
-        if saved_pct >= MIN_SAVINGS and ssim >= fallback_floor:
+        if (saved_pct >= MIN_SAVINGS or has_manual_crop) and ssim >= fallback_floor:
             # Save this as the best fallback so far
             if linear_best_acceptable_path and linear_best_acceptable_path.exists():
                 linear_best_acceptable_path.unlink()  # discard older, worse fallback
@@ -3098,7 +2677,7 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
               f"Saved: {_ba_saved_pct:.1f}% | SSIM: {_ba_ssim:.4f}{NC}")
         print(f" {BG}>>> SUCCESS (fallback)! {format_size(_ba_saved_bytes)} "
               f"({_ba_saved_bytes*100/size_to_compare:.1f}%) saved.{NC}")
-        batch_stats['total_saved_bytes'] += _ba_saved_bytes
+        batch_stats['total_saved_bytes'] += max(0, _ba_saved_bytes)
         batch_stats['success'] += 1
         last_encode_result['filename'] = input_path.name
         last_encode_result['status'] = 'success'
@@ -3134,7 +2713,7 @@ def print_batch_summary():
     print(f" {G}Success:{NC}   {batch_stats['success']} files")
     print(f" {Y}Skipped:{NC}   {batch_stats['skipped']} files")
     print(f" {R}Failed:{NC}    {batch_stats['failed']} files")
-    print(f" {BG}Saved:{NC}     {format_size(batch_stats['total_saved_bytes'])}")
+    print(f" {BG}Saved:{NC}     {format_size(max(0, batch_stats['total_saved_bytes']))}")
     print(f" {G}Time:{NC}      {format_time(batch_stats['total_time'])}")
     print(f"{'='*52}")
 
@@ -3153,13 +2732,13 @@ def write_encode_log(filename, status, encoder_name, quality=None, ssim=None,
         f.write(f"  Encoder:  {encoder_name}\n")
 
         if status == 'success':
-            if quality:
+            if quality is not None:
                 f.write(f"  Quality:  Q={quality}\n")
-            if ssim:
+            if ssim is not None:
                 f.write(f"  SSIM:     {ssim:.4f}\n")
-            if saved_pct:
+            if saved_pct is not None:
                 f.write(f"  Savings:  {saved_pct:.1f}%\n")
-            if saved_bytes:
+            if saved_bytes is not None:
                 f.write(f"  Saved:    {format_size(saved_bytes)}\n")
         elif reason:
             f.write(f"  Reason:   {reason}\n")
@@ -3205,7 +2784,7 @@ def write_json_result(path, results: list) -> bool:
 
 def build_parser():
     """The CLI surface — see tests/test_cli_contract.py for the invocation contract."""
-    parser = argparse.ArgumentParser(description='Multi-Platform Video Optimizer V2.1')
+    parser = argparse.ArgumentParser(description=f'Multi-Platform Video Optimizer V{VERSION}')
     parser.add_argument('files', nargs='*', help='Video files to optimize')
     # Derived from ENCODER_PROFILES rather than hardcoded: a profile the parser
     # rejects is unreachable on purpose-built hardware — auto-detection may pick
@@ -3238,6 +2817,8 @@ def build_parser():
                         help='Halve 48/50/60 fps footage (slow motion stays as it is)')
     parser.add_argument('--crop-bars', action='store_true',
                         help='Cut away black bars around the picture, where there are any')
+    parser.add_argument('--crop', metavar='W:H:X:Y',
+                        help='Crop video to rectangle W:H:X:Y in display pixels (overrides --crop-bars)')
     parser.add_argument('--no-audio', action='store_true', help='Leave every audio track out')
     parser.add_argument('--port', type=int,
                         help='Notify a companion server on this port when a file is done, via GET /api/mark_optimized?path=<path>')
@@ -3265,29 +2846,7 @@ def build_parser():
 
 def select_profile(encoder: str = 'auto', codec: str = 'hevc', preset: str = 'balanced') -> dict:
     """The encoder profile for this machine, codec and preset (main, fit.py)."""
-    encoder_key = detect_encoder() if encoder == 'auto' else encoder
-
-    # AV1 codec override: map hardware encoder → AV1 variant
-    if codec == 'av1':
-        av1_map = {
-            'videotoolbox': 'av1_software',
-            'nvenc': 'av1_nvenc',
-        }
-        # An explicitly chosen AV1 profile needs no mapping — without this,
-        # `--encoder av1_nvenc --codec av1` would fall into the else branch and
-        # print "AV1 not supported for encoder 'av1_nvenc'".
-        av1_key = encoder_key if encoder_key.startswith('av1_') else av1_map.get(encoder_key)
-        if av1_key and av1_key in ENCODER_PROFILES:
-            print(f"{Y}🧪 AV1 Experimental: switching from {encoder_key} → {av1_key}{NC}")
-            encoder_key = av1_key
-        else:
-            print(f"{Y}⚠️  AV1 not supported for encoder '{encoder_key}', falling back to HEVC.{NC}")
-
-    # Apply user-selected encoding preset (fast / balanced / best)
-    profile = apply_encoding_preset(ENCODER_PROFILES[encoder_key], preset)
-    profile['_encoder_key'] = encoder_key  # for encode-history bucketing
-    profile['_target_codec'] = 'av1' if 'av1' in encoder_key else 'hevc'  # for the pre-flight gate
-    return profile
+    return _select_profile(encoder, codec, preset, detect_encoder_fn=detect_encoder)
 
 
 def abort_on_sigterm(signum, frame):
@@ -3312,7 +2871,7 @@ def main():
     preset = getattr(args, 'preset', 'balanced')
     profile = select_profile(args.encoder, getattr(args, 'codec', 'hevc'), preset)
     preset_labels = {'fast': '⚡ Fast', 'balanced': '⚖️  Balanced', 'best': '🏆 Best'}
-    print(f"{BG}VIDEO OPTIMIZER V2.1{NC} - {G}{profile['name']}{NC} | Preset: {preset_labels.get(preset, preset)}")
+    print(f"{BG}VIDEO OPTIMIZER V{VERSION}{NC} - {G}{profile['name']}{NC} | Preset: {preset_labels.get(preset, preset)}")
     audio_mode_labels = {
         'moderate': 'Moderate (-19 LUFS, Mittelweg)',
         'enhanced': 'Enhanced (-16 LUFS, laut/Streaming)',
@@ -3343,11 +2902,17 @@ def main():
         except EOFError:
             return
 
-    # Filter out flags from files
-    files = [f for f in files if not f.startswith('-')]
+    # Filter out unknown flags, while keeping existing files whose names start with '-'
+    files = [f for f in files if not f.startswith('-') or Path(f).expanduser().exists()]
+
+    if args.crop:
+        try:
+            parse_crop(args.crop)
+        except ValueError as exc:
+            build_parser().error(str(exc))
 
     edit_request = EditRequest(half_fps=args.half_fps, crop_bars=args.crop_bars,
-                               mute=args.no_audio)
+                               mute=args.no_audio, crop=args.crop)
     if args.preview:
         ok = all(make_preview(f, profile, args.preview, audio_mode=args.audio_mode, ss=args.ss,
                               to=args.to, scale_height=args.scale_height,
@@ -3379,7 +2944,8 @@ def main():
             )
         except KeyboardInterrupt:
             print(f"\n{R}>>> Abort.{NC}")
-            discard_abort_leftovers(Path(f).expanduser(), sys.stdin.isatty())
+            discard_abort_leftovers(Path(f).expanduser(), sys.stdin.isatty(),
+                                    output_dir=args.output_dir)
             sys.exit(1)
 
         # Write to encode log (for both batch controller and single-file calls)
@@ -3397,8 +2963,7 @@ def main():
             )
 
             # Feed the encode history so future runs start at a better Q
-            if (OPTIMIZER_UTILS_AVAILABLE
-                    and last_encode_result['status'] == 'success'
+            if (last_encode_result['status'] == 'success'
                     and last_encode_result.get('quality') is not None):
                 append_encode_history({
                     'ts': datetime.now().isoformat(timespec='seconds'),
@@ -3431,8 +2996,8 @@ def main():
         log_path = LOG_DIR / f"encode_{log_date}.log"
         print(f"\n{G}📝 Log:{NC} {log_path}")
 
-    # Open folder and play sound
-    if files:
+    # Open folder and play sound (skip GUI folder launch for machine-readable --json-out runs)
+    if files and not args.json_out:
         last_path = files[-1]
         folder = Path(last_path).parent
         if folder.exists():

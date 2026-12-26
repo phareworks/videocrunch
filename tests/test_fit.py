@@ -60,6 +60,73 @@ class TestOutputName:
         assert fit.output_path_for(tmp_path / "a.mov", 25) == tmp_path / "a_25MB 2.mp4"
 
 
+class TestCrop:
+    def test_crop_flag_parses(self):
+        args = fit.build_parser().parse_args(["clip.mp4", "--max-mb", "10", "--crop", "720:720:100:0"])
+        assert args.crop == "720:720:100:0"
+
+    def test_crop_uses_cropped_dimensions_for_plan(self, monkeypatch, tmp_path):
+        src = tmp_path / "small.mp4"
+        src.write_bytes(b"0" * 1000)  # well under 25 MB
+        recorded = {}
+
+        monkeypatch.setattr(fit, "get_video_info",
+                            lambda p: {"width": 3840, "height": 2160, "duration": 10.0, "fps": 30})
+        monkeypatch.setattr(fit, "probe_stream_inventory", lambda p: [{"codec_type": "video"}])
+        monkeypatch.setattr(fit, "_encode", lambda *a, **kw: False)
+
+        real_plan = fit.plan
+
+        def spy_plan(max_bytes, seconds, info, audio, **kw):
+            recorded["width"] = info["width"]
+            recorded["height"] = info["height"]
+            return real_plan(max_bytes, seconds, info, audio, **kw)
+
+        monkeypatch.setattr(fit, "plan", spy_plan)
+        fit.fit_file(src, 25.0, {"hwaccel_input": [], "codec": "hevc_videotoolbox",
+                                 "encoder_args": [], "quality_flag": "-q:v",
+                                 "video_filter": "format=yuv420p"},
+                     fit.EditRequest(crop="1080:1080:500:200"), "standard", output_dir=tmp_path)
+        assert recorded == {"width": 1080, "height": 1080}
+
+
+class TestSvtAv1BitrateMode:
+    def test_svtav1_uses_rc1_tbr_without_crf_zero(self):
+        from videocrunch import ENCODER_PROFILES, build_ffmpeg_command
+        cmd = build_ffmpeg_command(
+            "in.mp4", "out.mp4", ENCODER_PROFILES["av1_software"], 0,
+            audio_mode="standard", target_bitrate_kbps=1500,
+        )
+        assert "-crf" not in cmd
+        assert cmd[cmd.index("-b:v") + 1] == "1500k"
+        assert cmd[cmd.index("-svtav1-params") + 1] == "rc=1:tbr=1500"
+
+
+class TestFitEvents:
+    def test_emit_includes_version_and_fit_attempt_detail_code(self, monkeypatch, tmp_path):
+        import io
+        out = io.StringIO()
+        monkeypatch.setattr(fit, "event_stream", out)
+        src = tmp_path / "big.mp4"
+        src.write_bytes(b"0" * 2_000_000)
+        monkeypatch.setattr(fit, "get_video_info",
+                            lambda p: {"width": 1920, "height": 1080, "duration": 10.0, "fps": 30})
+        monkeypatch.setattr(fit, "probe_stream_inventory", lambda p: [{"codec_type": "video"}])
+        monkeypatch.setattr(fit, "_encode", lambda *a, **kw: (False, "boom"))
+        res = fit.fit_file(src, 1.0, {"hwaccel_input": [], "codec": "hevc_videotoolbox",
+                                      "encoder_args": [], "quality_flag": "-q:v",
+                                      "video_filter": "format=yuv420p"},
+                           fit.EditRequest(), "standard", output_dir=tmp_path)
+        assert res["status"] == "failed"
+        assert "boom" in res["reason"]
+        events = [json.loads(ln) for ln in out.getvalue().splitlines()]
+        assert events
+        assert all(e["v"] == 1 for e in events)
+        assert events[0]["detail_code"] == "fit_attempt"
+        assert events[0]["detail_args"]["attempt"] == 1
+        assert events[0]["detail_args"]["max_tries"] == fit.MAX_TRIES
+
+
 @pytest.mark.skipif(not HAS_FFMPEG, reason="needs ffmpeg")
 class TestRealRun:
     def test_comes_in_under_the_limit(self, tmp_path):

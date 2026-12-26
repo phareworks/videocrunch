@@ -26,6 +26,7 @@ from bitrate import (  # noqa: E402
     EncodingParams,
     analyze_bitrate,
     calculate_encoding_params,
+    scan_bitrate_and_hotspots,
 )
 
 # ---------------------------------------------------------------------------
@@ -190,6 +191,42 @@ class TestAnalyzePackets:
         )
         assert profile.max_bitrate_kbps == pytest.approx(8000)
         assert profile.bitrate_variance == pytest.approx(1200)
+
+    def test_single_pass_csv_returns_bitrate_and_hotspots(self):
+        import io
+
+        csv_lines = "\n".join([
+            "0.0,62500",
+            "0.5,62500",
+            "5.0,187500",
+            "N/A,99999",
+            "badline",
+        ]) + "\n"
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = io.StringIO(csv_lines)
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with patch("bitrate.subprocess.Popen", return_value=FakeProc()) as mock_popen:
+            profile, buckets = scan_bitrate_and_hotspots(
+                "/fake/video.mp4",
+                bucket_len=5.0,
+                info={"codec": "h264", "width": 1920, "height": 1080, "duration": 10.0, "fps": 30.0},
+            )
+        assert mock_popen.call_count == 1
+        cmd = mock_popen.call_args.args[0]
+        assert "-show_packets" in cmd
+        assert "csv=p=0" in cmd
+        assert profile.max_bitrate_kbps == pytest.approx(1500.0)
+        assert profile.min_bitrate_kbps == pytest.approx(1000.0)
+        assert buckets == {0: 125000, 1: 187500}
 
     def test_no_packets_falls_back_to_ratios_of_the_average(self):
         profile = analyze_with(

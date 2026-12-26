@@ -1,8 +1,15 @@
+[project]
+name = "videocrunch"
+version = "1.0.0"
+description = "Lossless-perception video compression engine and batch tools"
+requires-python = ">=3.11"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"
 
 [tool.ruff.lint]
 # Declared under [tool.ruff.lint] rather than top-level — the top-level form

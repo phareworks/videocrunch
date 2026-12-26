@@ -13,35 +13,10 @@ import math
 import os
 import subprocess
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
-# ---------------------------------------------------------------------------
-# Codec efficiency ratios – when transcoding *from* one codec *to* another,
-# the target codec may be more efficient.  A ratio < 1.0 means the target
-# codec can achieve the same perceptual quality at a lower bitrate.
-#
-# Key = (source_codec, target_codec)   Value = efficiency multiplier
-# e.g. H.264 → H.265 typically needs only ~60-70% of the bitrate.
-# ---------------------------------------------------------------------------
-CODEC_EFFICIENCY: Dict[Tuple[str, str], float] = {
-    ("h264", "hevc"):  0.65,
-    ("h264", "h265"):  0.65,
-    ("h264", "av1"):   0.55,
-    ("hevc", "h264"):  1.40,
-    ("h265", "h264"):  1.40,
-    ("hevc", "av1"):   0.80,
-    ("h265", "av1"):   0.80,
-    ("av1",  "h264"):  1.70,
-    ("av1",  "hevc"):  1.25,
-    ("av1",  "h265"):  1.25,
-    ("mpeg4", "h264"): 0.60,
-    ("mpeg4", "hevc"): 0.45,
-    ("mpeg2video", "h264"): 0.50,
-    ("mpeg2video", "hevc"): 0.35,
-    ("vp8",  "h264"):  0.75,
-    ("vp9",  "hevc"):  0.90,
-    ("vp9",  "h264"):  1.10,
-}
+from savings import CODEC_EFFICIENCY  # noqa: F401  (single source of truth)
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +180,133 @@ class EncodingParams:
 # ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
+def _stop_process(process, stop_fn: Optional[Callable] = None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    if stop_fn is not None:
+        stop_fn(process)
+        return
+    try:
+        process.kill()
+        process.wait()
+    except OSError:
+        pass
+
+
+def scan_video_packets(
+    filepath: Union[str, Path],
+    bucket_len: float = 5.0,
+    duration_s: float = 0.0,
+    stop_fn: Optional[Callable] = None,
+) -> Tuple[Optional[Dict[str, object]], Dict[int, int]]:
+    """Single streaming CSV `ffprobe -show_packets` scan for bitrate AND hotspots.
+
+    Returns `(stats_dict | None, hotspot_buckets)` where:
+    - `stats_dict` carries `bitrate_samples`, `avg_bitrate_kbps`,
+      `max_bitrate_kbps`, `min_bitrate_kbps`, `bitrate_variance` (1-second windows).
+    - `hotspot_buckets` maps `int(pts / bucket_len)` -> total packet bytes.
+    """
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_packets",
+        "-show_entries", "packet=pts_time,size",
+        "-of", "csv=p=0",
+        str(filepath),
+    ]
+    window_bits: Dict[int, int] = {}
+    buckets: Dict[int, int] = {}
+    timeout = max(120, int(duration_s * 0.5) + 10)
+    process = None
+    timed_out = False
+    try:
+        process = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        )
+        assert process.stdout is not None
+        for line in process.stdout:
+            parts = line.strip().split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                pts = float(parts[0])
+                size_bytes = int(parts[1])
+            except ValueError:
+                continue
+            sec = int(pts)
+            window_bits[sec] = window_bits.get(sec, 0) + size_bytes * 8
+            if bucket_len > 0:
+                bucket = int(pts / bucket_len)
+                buckets[bucket] = buckets.get(bucket, 0) + size_bytes
+        process.wait(timeout=timeout)
+    except KeyboardInterrupt:
+        _stop_process(process, stop_fn)
+        raise
+    except subprocess.TimeoutExpired:
+        _stop_process(process, stop_fn)
+        timed_out = True
+    except (subprocess.SubprocessError, OSError, ValueError):
+        _stop_process(process, stop_fn)
+        return None, {}
+
+    if timed_out:
+        return {"timed_out": True}, buckets
+    if not window_bits:
+        return None, buckets
+
+    kbps_samples = [bits / 1000.0 for bits in window_bits.values()]
+    mean = sum(kbps_samples) / len(kbps_samples)
+    variance = sum((s - mean) ** 2 for s in kbps_samples) / len(kbps_samples)
+    return {
+        "bitrate_samples": kbps_samples,
+        "avg_bitrate_kbps": mean,
+        "max_bitrate_kbps": max(kbps_samples),
+        "min_bitrate_kbps": min(kbps_samples),
+        "bitrate_variance": math.sqrt(variance),
+    }, buckets
+
+
+def scan_bitrate_and_hotspots(
+    filepath: Union[str, Path],
+    bucket_len: float = 5.0,
+    info: Optional[dict] = None,
+    stop_fn: Optional[Callable] = None,
+) -> Tuple[BitrateProfile, Dict[int, int]]:
+    """Build a `BitrateProfile` AND hotspot buckets from ONE `ffprobe` packet pass."""
+    path_str = str(filepath)
+    profile = BitrateProfile(filepath=path_str)
+    if info:
+        profile.source_codec = str(info.get("codec") or "unknown")
+        profile.resolution = (int(info.get("width") or 0), int(info.get("height") or 0))
+        profile.duration_s = float(info.get("duration") or 0.0)
+        profile.fps = float(info.get("fps") or 0.0)
+        if info.get("bitrate"):
+            profile.avg_bitrate_kbps = float(info["bitrate"]) / 1000.0
+
+    stats, buckets = scan_video_packets(
+        path_str, bucket_len=bucket_len, duration_s=profile.duration_s, stop_fn=stop_fn
+    )
+    if stats:
+        if stats.get("timed_out"):
+            if profile.max_bitrate_kbps == 0 and profile.avg_bitrate_kbps > 0:
+                profile.max_bitrate_kbps = profile.avg_bitrate_kbps * 2.0
+                profile.bitrate_variance = profile.avg_bitrate_kbps * 0.3
+        else:
+            profile.bitrate_samples = list(stats["bitrate_samples"])  # type: ignore[arg-type]
+            profile.max_bitrate_kbps = float(stats["max_bitrate_kbps"])  # type: ignore[arg-type]
+            profile.min_bitrate_kbps = float(stats["min_bitrate_kbps"])  # type: ignore[arg-type]
+            if profile.avg_bitrate_kbps == 0:
+                profile.avg_bitrate_kbps = float(stats["avg_bitrate_kbps"])  # type: ignore[arg-type]
+            profile.bitrate_variance = float(stats["bitrate_variance"])  # type: ignore[arg-type]
+
+    if profile.max_bitrate_kbps == 0 and profile.avg_bitrate_kbps > 0:
+        profile.max_bitrate_kbps = profile.avg_bitrate_kbps * 1.5
+    if profile.min_bitrate_kbps == 0 and profile.avg_bitrate_kbps > 0:
+        profile.min_bitrate_kbps = profile.avg_bitrate_kbps * 0.3
+
+    return profile, buckets
+
+
 def analyze_bitrate(filepath: str) -> BitrateProfile:
     """
     Use ffprobe to deeply analyse a video file's bitrate characteristics.

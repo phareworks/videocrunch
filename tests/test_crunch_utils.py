@@ -169,6 +169,14 @@ class TestHdr:
         profile = {"codec": "hevc_qsv", "encoder_args": [], "video_filter": "format=yuv420p"}
         assert apply_hdr_adjustments(profile, HDR10) is None
 
+    def test_av1_encoders_support_10bit_hdr(self):
+        for codec, want_pix in (("av1_nvenc", "p010le"), ("libsvtav1", "yuv420p10le")):
+            profile = {"codec": codec, "encoder_args": [], "video_filter": "format=yuv420p"}
+            adj = apply_hdr_adjustments(profile, HDR10)
+            assert adj is not None
+            assert want_pix in adj["video_filter"]
+            assert "smpte2084" in adj["color_args"]
+
     def test_10bit_sdr_gets_main10_without_bt2020_tags(self):
         ten_bit_sdr = {**SDR, "pix_fmt": "yuv420p10le"}
         assert is_hdr(ten_bit_sdr) is False

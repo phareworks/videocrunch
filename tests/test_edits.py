@@ -21,10 +21,14 @@ from videocrunch import (  # noqa: E402
     Edits,
     bars_crop,
     build_ffmpeg_command,
+    build_parser,
     edits_bitrate_scale,
     get_multi_ssim,
+    get_video_info,
     half_frame_rate,
+    parse_crop,
     settle_edits,
+    should_replace,
 )
 
 VT = ENCODER_PROFILES["libx265"]
@@ -88,12 +92,86 @@ class TestSettle:
         assert edits.crop is None
         assert "GPU" in capsys.readouterr().out
 
+    def test_gpu_decoding_keeps_frame_rate(self, capsys):
+        cuda = {"hwaccel_input": ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]}
+        edits = settle_edits(EditRequest(half_fps=True), {"fps": 60, "fps_frac": "60/1"}, "x.mov", cuda)
+        assert edits.fps is None
+        assert "GPU" in capsys.readouterr().out
+
+    def test_parse_time_to_seconds_handles_extended_and_fractional(self):
+        from videocrunch import parse_time_to_seconds
+        assert parse_time_to_seconds("25:30:10.5") == pytest.approx(25 * 3600 + 30 * 60 + 10.5)
+        assert parse_time_to_seconds("02:15.25") == pytest.approx(135.25)
+        assert parse_time_to_seconds("12.75") == pytest.approx(12.75)
+        assert parse_time_to_seconds(None) == 0.0
+        assert parse_time_to_seconds("bad") == 0.0
+
+    def test_prepare_encode_downscale_scale_uses_cropped_short_side(self, monkeypatch, tmp_path):
+        import videocrunch
+        src = tmp_path / "wide.mp4"
+        src.write_bytes(b"0" * 1000)
+        seen = {}
+        real_scale = videocrunch.downscale_bitrate_scale
+
+        def spy_scale(scale_height, source_height):
+            seen["args"] = (scale_height, source_height)
+            return real_scale(scale_height, source_height)
+
+        monkeypatch.setattr(videocrunch, "get_video_info",
+                            lambda p: {"width": 3840, "height": 2160, "duration": 10.0, "fps": 30,
+                                       "codec": "h264", "pix_fmt": "yuv420p"})
+        monkeypatch.setattr(videocrunch, "probe_stream_inventory", lambda p: [{"codec_type": "video"}])
+        monkeypatch.setattr(videocrunch, "analyze_bitrate", lambda p: (_ for _ in ()).throw(RuntimeError("skip")))
+        monkeypatch.setattr(videocrunch, "analyze_packet_hotspots", lambda p: {})
+        monkeypatch.setattr(videocrunch, "downscale_bitrate_scale", spy_scale)
+        videocrunch.prepare_encode(
+            src, VT, copy_audio=True, audio_mode="standard", scale_height=720,
+            force=True, edit_request=EditRequest(crop="1080:1080:500:200"), output_dir=tmp_path,
+        )
+        assert seen["args"] == (720, 1080)
+
     def test_fewer_frames_need_fewer_bits(self):
         assert edits_bitrate_scale(Edits(fps="60/2"), {}) < 1
 
     def test_a_smaller_picture_needs_fewer_bits(self):
         scale = edits_bitrate_scale(Edits(crop="1920:800:0:140"), {"width": 1920, "height": 1080})
         assert abs(scale - 800 / 1080) < 1e-6
+
+    def test_manual_crop_overrides_crop_bars(self):
+        edits = settle_edits(EditRequest(crop_bars=True, crop="640:360:100:50"),
+                             {"width": 1920, "height": 1080}, "x.mov", VT)
+        assert edits.crop == "640:360:100:50"
+
+    def test_manual_crop_gpu_decode_warns_and_skips(self, capsys):
+        cuda = {"hwaccel_input": ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]}
+        edits = settle_edits(EditRequest(crop="640:360:0:0"), {"width": 1920, "height": 1080}, "x.mov", cuda)
+        assert edits.crop is None
+        assert "GPU" in capsys.readouterr().out
+
+    def test_should_replace_refuses_manual_crop(self):
+        assert should_replace(True, "compress", False, has_crop=False)
+        assert not should_replace(True, "compress", False, has_crop=True)
+
+
+class TestParseCrop:
+    def test_valid_crop_passes(self):
+        assert parse_crop("1080:1080:420:0", 1920, 1080) == "1080:1080:420:0"
+
+    def test_odd_values_align_to_even_and_clamp(self):
+        assert parse_crop("1001:501:101:51", 1920, 1080) == "1000:500:100:50"
+        assert parse_crop("3000:2000:1800:1000", 1920, 1080) == "120:80:1800:1000"
+
+    def test_full_frame_crop_collapses_to_none(self):
+        assert parse_crop("1920:1080:0:0", 1920, 1080) is None
+
+    @pytest.mark.parametrize("bad", ["abc", "100:200:0", "0:200:0:0", "100:-10:0:0", "100:200:0:0:1"])
+    def test_invalid_crop_raises(self, bad):
+        with pytest.raises(ValueError):
+            parse_crop(bad)
+
+    def test_cli_parses_manual_crop(self):
+        args = build_parser().parse_args(["clip.mp4", "--crop", "720:720:100:200"])
+        assert args.crop == "720:720:100:200"
 
 
 class TestCommand:
@@ -156,6 +234,10 @@ class TestBatchForwards:
         args = batch.build_parser().parse_args(["--files", "/a.mov"])
         assert batch.edit_flags(args) == ()
 
+    def test_manual_crop_forwards_to_workers(self):
+        args = batch.build_parser().parse_args(["--files", "/a.mov", "--crop", "640:480:100:60"])
+        assert batch.edit_flags(args) == ("--crop", "640:480:100:60")
+
 
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
 
@@ -180,6 +262,22 @@ class TestQualityCheckSeesTheEdit:
         cmd = build_ffmpeg_command(src, out, VT, 18, audio_mode="standard", edits=edits)
         subprocess.run(cmd, check=True, capture_output=True)
         assert get_multi_ssim(src, out, [0.5], [0.5], 1.5, edits=edits) > 0.97
+
+    def test_manual_crop_produces_exact_dimensions_and_high_ssim(self, tmp_path):
+        src = tmp_path / "src_crop.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc2=duration=2:size=640x360:rate=30",
+             "-c:v", "libx264", "-qp", "0", str(src)],
+            check=True)
+        edits = settle_edits(EditRequest(crop="320:240:160:60"),
+                             {"width": 640, "height": 360}, src, VT)
+        out = tmp_path / "cropped.mp4"
+        cmd = build_ffmpeg_command(src, out, VT, 18, audio_mode="standard", edits=edits)
+        subprocess.run(cmd, check=True, capture_output=True)
+        info = get_video_info(out)
+        assert (info["width"], info["height"]) == (320, 240)
+        assert get_multi_ssim(src, out, [0.5], [0.5], 1.0, edits=edits) > 0.97
 
 
 class TestScanOffersIt:

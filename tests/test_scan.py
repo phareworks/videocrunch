@@ -148,6 +148,38 @@ class TestEntryFromProbe:
         assert e is not None
         assert e["frame_rate"] == 0.0
 
+    def test_display_dimensions_apply_rotation_and_sar(self):
+        rotated = probe_to_media("/lib/rot.mov", {
+            "format": {"size": "100", "duration": "10", "bit_rate": "80"},
+            "streams": [{"codec_type": "video", "codec_name": "hevc",
+                         "width": 1920, "height": 1080, "avg_frame_rate": "30/1",
+                         "side_data_list": [{"rotation": -90}]}],
+        })
+        assert rotated["width"] == 1080
+        assert rotated["height"] == 1920
+        assert rotated["coded_width"] == 1920
+        assert rotated["coded_height"] == 1080
+
+        anamorphic = probe_to_media("/lib/sar.mp4", {
+            "format": {"size": "100", "duration": "10", "bit_rate": "80"},
+            "streams": [{"codec_type": "video", "codec_name": "h264",
+                         "width": 720, "height": 576, "sample_aspect_ratio": "64:45",
+                         "avg_frame_rate": "25/1"}],
+        })
+        assert anamorphic["width"] == 1024
+        assert anamorphic["height"] == 576
+        assert anamorphic["coded_width"] == 720
+        assert anamorphic["coded_height"] == 576
+
+        plain = probe_to_media("/lib/plain.mp4", {
+            "format": {"size": "100", "duration": "10", "bit_rate": "80"},
+            "streams": [{"codec_type": "video", "codec_name": "h264",
+                         "width": 1920, "height": 1080, "sample_aspect_ratio": "1:1",
+                         "avg_frame_rate": "30/1"}],
+        })
+        assert "coded_width" not in plain
+        assert "coded_height" not in plain
+
 
 class TestFindVideos:
     def test_finds_videos_recursively_and_ignores_other_files(self, tmp_path):
@@ -162,6 +194,14 @@ class TestFindVideos:
     def test_extension_match_is_case_insensitive(self, tmp_path):
         (tmp_path / "a.MP4").touch()
         assert [p.name for p in find_videos(tmp_path)] == ["a.MP4"]
+
+    def test_prunes_system_and_library_directories(self, tmp_path):
+        for skip in (".git", ".Trash", ".Spotlight-V100", ".fseventsd", "@eaDir", "Photos.photoslibrary"):
+            d = tmp_path / skip
+            d.mkdir()
+            (d / "skip.mp4").touch()
+        (tmp_path / "keep.mp4").touch()
+        assert [p.name for p in find_videos(tmp_path)] == ["keep.mp4"]
 
     def test_skips_the_optimizer_own_output(self, tmp_path):
         # Listing _opt.mp4 files as re-encode candidates would offer to
@@ -878,3 +918,14 @@ class TestRunBatch:
         monkeypatch.setattr("scan.subprocess.run", fake_run)
         assert run_batch(["/v/Urlaub, Tag 1.mov", "/v/b.mp4"], "enhanced") == 0
         assert seen["files"] == ["/v/Urlaub, Tag 1.mov", "/v/b.mp4"]
+
+    def test_codec_flag_is_forwarded_to_batch(self, monkeypatch):
+        seen_cmd = []
+
+        def fake_run(cmd, *a, **kw):
+            seen_cmd.extend(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr("scan.subprocess.run", fake_run)
+        assert run_batch(["/v/a.mp4"], "standard", codec="av1") == 0
+        assert seen_cmd[seen_cmd.index("--codec") + 1] == "av1"

@@ -539,7 +539,8 @@ class TestMP4StreamingLayout:
     """
 
     @pytest.fixture(scope="class")
-    def rich_metadata_clip(self, tmp_path_factory):
+    @classmethod
+    def rich_metadata_clip(cls, tmp_path_factory):
         path = tmp_path_factory.mktemp("meta") / "iphone_like.mov"
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error",

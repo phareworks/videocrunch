@@ -64,6 +64,15 @@ class TestFilters:
     def test_normal_speed_adds_nothing(self):
         assert "setpts" not in gif.video_filter(fps=15, width=480, hdr=False, speed=1)
 
+    def test_crop_runs_before_scale(self):
+        vf = gif.video_filter(fps=15, width=480, hdr=False, crop="320:240:100:50")
+        assert "crop=320:240:100:50" in vf
+        assert vf.index("crop=320:240:100:50") < vf.index("scale=")
+
+    def test_crop_flag_parses(self):
+        args = gif.build_parser().parse_args(["clip.mp4", "--crop", "320:240:100:50"])
+        assert args.crop == "320:240:100:50"
+
     def test_hdr_is_recognised_by_its_transfer(self):
         assert gif.is_hdr({"color_transfer": "arib-std-b67"})
         assert gif.is_hdr({"color_transfer": "smpte2084"})
@@ -189,3 +198,14 @@ class TestRealExport:
         estimate = json.loads(run.stdout)
         assert estimate["width"] == 200
         assert 0.5 < estimate["estimated_bytes"] / out.stat().st_size < 1.5
+
+    def test_crop_produces_exact_square_gif(self, clip, tmp_path):
+        out = tmp_path / "square.gif"
+        report = tmp_path / "square.json"
+        run = self._run(clip, "--width", 480, "--fps", 10, "--to", 1.5,
+                        "--crop", "240:240:200:60", "--encoder", "ffmpeg",
+                        "--output", out, "--json-out", report)
+        assert run.returncode == 0, run.stdout + run.stderr
+        result = json.loads(report.read_text())
+        assert result["status"] == "success"
+        assert (result["width"], result["height"]) == (240, 240)

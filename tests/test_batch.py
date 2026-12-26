@@ -1,7 +1,6 @@
 """Unit tests for batch_controller output parsing (pure logic, no ffmpeg)."""
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -117,17 +116,34 @@ class TestAbort:
     def test_cancelled_file_is_reported_as_cancelled(self, monkeypatch):
         # Not "failed": the wizard would count it as an error and offer a
         # quality-floor retry for a file nobody let finish.
+        ready_worker = (
+            "import signal, sys, time\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from videocrunch import abort_on_sigterm\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, abort_on_sigterm)\n"
+            "print('Pass: Q=75', flush=True)\n"
+            "try:\n"
+            "    time.sleep(30)\n"
+            "except KeyboardInterrupt:\n"
+            "    sys.exit(7)\n"
+        )
         monkeypatch.setattr(batch, "build_optimizer_command",
-                            lambda *a, **kw: [sys.executable, "-c", FAKE_WORKER])
+                            lambda *a, **kw: [sys.executable, "-c", ready_worker])
+        ready = threading.Event()
+        orig_emit = batch.emit
+
+        def spy_emit(event, **fields):
+            if event == "progress":
+                ready.set()
+            return orig_emit(event, **fields)
+
+        monkeypatch.setattr(batch, "emit", spy_emit)
         outcome = {}
         worker = threading.Thread(target=lambda: outcome.update(
             r=batch.run_optimizer(("/v/a.mov", None, "standard", None, None, False, "hevc", None, None, (), 1))))
         worker.start()
-        for _ in range(100):
-            if batch.active_workers:
-                break
-            time.sleep(0.05)
-        time.sleep(0.3)  # let the fake worker install its handler
+        assert ready.wait(timeout=10), "worker never installed SIGTERM handler"
         batch.abort_workers()
         worker.join(timeout=10)
         _, ok, result = outcome["r"]
@@ -140,6 +156,7 @@ class TestAbort:
             ("/v/a.mov", None, "standard", None, None, False, "hevc", None, None, (), 1))
         assert not ok
         assert result["status"] == "cancelled"
+        assert batch.worker_status[1]["status"] == "cancelled"
 
 
 class TestProgressTracker:
@@ -294,6 +311,37 @@ class TestProgressTracker:
             assert t.state()["detail_code"] == expected_code
             assert t.state()["detail_args"] == expected_args
 
+    def test_presearch_narrows_expected_passes_and_tracks_integrity_progress(self):
+        t = batch.ProgressTracker()
+        assert t.feed("Pre-Search Result: Q=45 → full search narrowed to [55..45]") is True
+        assert t.state()["expected_passes"] == 2
+        t.feed("Pass: Q=55")
+        t.feed(" hevc [====] 99% | 2.6x | 6.2M")
+        assert t.state()["expected_passes"] == 2
+        assert t.feed(" -> Verifying output integrity...") is True
+        assert t.state()["phase"] == "finalize"
+        assert t.state()["detail_code"] == "verifying_integrity"
+        assert t.state()["percent"] == 0
+        assert t.feed(" -> Verifying integrity... 45%") is True
+        assert t.state()["phase"] == "finalize"
+        assert t.state()["percent"] == 45
+        assert "speed" not in t.state()
+
+    def test_presearch_expected_passes_single_and_wide_ranges(self):
+        t_single = batch.ProgressTracker()
+        assert t_single.feed("Pre-Search Result: Q=45 → full search narrowed to [45..45]") is True
+        assert t_single.state()["expected_passes"] == 1
+
+        t_wide = batch.ProgressTracker()
+        assert t_wide.feed("Pre-Search Result: Q=30 → full search narrowed to [10..50]") is True
+        assert t_wide.state()["expected_passes"] == 6
+
+    def test_copy_mode_sets_expected_passes_to_one(self):
+        t = batch.ProgressTracker()
+        assert t.feed(">>> COPY MODE: Skipping re-encode logic.") is True
+        assert t.state()["expected_passes"] == 1
+        assert t.state()["detail_code"] == "copy_mode"
+
 
 EVENT_WORKER = r"""
 import sys
@@ -334,6 +382,61 @@ class TestEvents:
         progress = [e for e in events if e["event"] == "progress"]
         assert {"phase": "check", "pass": 1, "q": 75, "percent": 60}.items() <= progress[-1].items()
         assert events[-1]["status"] == "success"
+        assert all(e["v"] == 1 for e in events)
+        for key in ("output_path", "dropped", "dolby_vision", "duration"):
+            assert key in events[-1]
+
+    def test_broken_pipe_in_emit_triggers_abort(self, monkeypatch):
+        class BrokenStream:
+            def write(self, _data):
+                raise BrokenPipeError("pipe closed")
+
+            def flush(self):
+                pass
+
+        called = []
+        monkeypatch.setattr(batch, "event_stream", BrokenStream())
+        monkeypatch.setattr(batch, "abort_workers", lambda: called.append(True))
+        batch.emit("progress", percent=50)
+        assert called == [True]
+
+    def test_main_returns_nonzero_when_no_files(self, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["batch.py", "--files", " , ", "--events"])
+        assert batch.main() == 1
+
+    def test_main_splits_summary_stats_and_leases_workers(self, capture, monkeypatch, tmp_path):
+        import io
+        import json
+        out = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", out)
+        monkeypatch.setattr(batch, "event_stream", None)
+        monkeypatch.setattr(batch, "get_best_encoder", lambda: ("mock", []))
+        monkeypatch.setattr(batch, "get_optimal_workers", lambda: 2)
+        monkeypatch.setattr(batch, "write_log", lambda *a, **kw: tmp_path / "batch.log")
+
+        def fake_run(args_tuple):
+            unpacked = batch._unpack_work_item(args_tuple)
+            path, wid = unpacked[0], unpacked[11]
+            assert wid in (1, 2)
+            if "skip" in path:
+                res = {"filename": "skip.mp4", "path": path, "status": "skipped", "saved_bytes": 0, "duration": 0.1}
+                return (path, True, res)
+            res = {"filename": "ok.mp4", "path": path, "status": "success", "saved_bytes": 1024, "duration": 0.2}
+            return (path, True, res)
+
+        monkeypatch.setattr(batch, "run_optimizer", fake_run)
+        monkeypatch.setattr(sys, "argv", ["batch.py", "--files", "/a/ok.mp4,/a/skip.mp4", "--events"])
+        rc = batch.main()
+        assert rc == 0
+        events = [json.loads(ln) for ln in out.getvalue().splitlines()]
+        summary = [e for e in events if e["event"] == "summary"][-1]
+        assert summary["v"] == 1
+        assert summary["total"] == 2
+        assert summary["succeeded"] == 1
+        assert summary["skipped"] == 1
+        assert summary["failed"] == 0
+        assert summary["cancelled"] == 0
+        assert summary["saved_bytes"] == 1024
 
     def test_without_the_flag_nothing_is_emitted(self, capture, monkeypatch):
         monkeypatch.setattr(batch, "event_stream", None)

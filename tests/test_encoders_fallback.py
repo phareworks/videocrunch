@@ -39,3 +39,18 @@ def test_no_log_fn_argument_does_not_crash(_mock_run):
     codec, args = detect_h264_encoder()
     assert isinstance(codec, str) and codec
     assert isinstance(args, list)
+
+
+def test_parse_encoder_names_matches_exact_tokens():
+    from encoders import parse_encoder_names
+    sample = (
+        "Encoders:\n"
+        " V..... libx265              libx265 H.265 / HEVC\n"
+        " V....D hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)\n"
+        " A..... aac                  AAC (Advanced Audio Coding)\n"
+        " V..... foo_hevc_nvenc_bar   Fake description mentioning hevc_qsv\n"
+    )
+    names = parse_encoder_names(sample)
+    assert "hevc_nvenc" in names
+    assert "libx265" in names
+    assert "hevc_qsv" not in names

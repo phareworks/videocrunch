@@ -19,7 +19,6 @@ import json
 import math
 import os
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -28,17 +27,27 @@ from typing import Optional
 
 from crunch_utils import (
     apply_hdr_adjustments,
+    audio_bitrate_kbps,
+    drain_pipe_async,
+    emit_event,
+    finish_pipe_drain,
     is_hdr_or_10bit,
     valid_live_bitrate,
     valid_live_speed,
 )
+from crunch_utils import (
+    output_path_for as _shared_output_path_for,
+)
+from vc_fs import atomic_replace
 from videocrunch import (
     EditRequest,
     Edits,
     abort_on_sigterm,
     build_ffmpeg_command,
+    crop_dimensions,
     get_video_info,
     half_frame_rate,
+    parse_crop,
     parse_time_to_seconds,
     probe_stream_inventory,
     select_profile,
@@ -60,10 +69,7 @@ event_stream = None
 
 def emit(event: str, **fields) -> None:
     """One machine-readable line, in batch.py's --events format."""
-    if event_stream is None:
-        return
-    event_stream.write(json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n")
-    event_stream.flush()
+    emit_event(event_stream, event, **fields)
 
 
 def video_kbps_for(max_bytes: float, seconds: float, audio_kbps: float) -> float:
@@ -86,12 +92,13 @@ def pick_short_side(kbps: float, width: int, height: int, fps: float) -> Optiona
     return None
 
 
-def plan(max_bytes: float, seconds: float, info: dict, audio_tracks: int) -> dict:
+def plan(max_bytes: float, seconds: float, info: dict, audio_tracks: int,
+         audio_kbps: float = AUDIO_KBPS) -> dict:
     """Bitrate, size and frame rate for one video; "error" when it cannot fit."""
-    kbps = video_kbps_for(max_bytes, seconds, AUDIO_KBPS * audio_tracks)
+    kbps = video_kbps_for(max_bytes, seconds, audio_kbps * audio_tracks)
     if kbps < MIN_VIDEO_KBPS:
         mb = max_bytes / 1e6
-        longest = max_bytes * 8 * OVERHEAD / ((MIN_VIDEO_KBPS + AUDIO_KBPS * audio_tracks) * 1000)
+        longest = max_bytes * 8 * OVERHEAD / ((MIN_VIDEO_KBPS + audio_kbps * audio_tracks) * 1000)
         return {"error": f"zu lang für {mb:g} MB (höchstens etwa {math.floor(longest)} s)"}
     width, height, fps = info.get("width") or 0, info.get("height") or 0, info.get("fps") or 30
     side = pick_short_side(kbps, width, height, fps)
@@ -107,39 +114,21 @@ def plan(max_bytes: float, seconds: float, info: dict, audio_tracks: int) -> dic
 
 def output_path_for(src: Path, max_mb: float, output_dir: Optional[Path] = None) -> Path:
     """`clip_25MB.mp4` next to the video (or in output_dir), `clip_25MB 2.mp4` when taken."""
-    dest_dir = Path(output_dir).expanduser() if output_dir else src.parent
-    base = f"{src.stem}_{max_mb:g}MB"
-    candidate = dest_dir / f"{base}.mp4"
-    n = 2
-    while candidate.exists():
-        candidate = dest_dir / f"{base} {n}.mp4"
-        n += 1
-    return candidate
+    return _shared_output_path_for(src, suffix=f"_{max_mb:g}MB", ext=".mp4", output_dir=output_dir)
 
 
 def publish(part: Path, out: Path) -> None:
-    """Give the finished `.part` file its real name, visible in Finder.
-
-    On iCloud Drive (Desktop & Documents) a dot-file gets the UF_HIDDEN
-    flag, and a rename keeps it: `ls` lists the result, Finder does not.
-    Clear the flag once the file has its real name.
-    """
-    part.replace(out)
-    hidden = getattr(stat, "UF_HIDDEN", 0)
-    if hidden and hasattr(os, "chflags"):
-        try:
-            flags = out.stat().st_flags
-            if flags & hidden:
-                os.chflags(out, flags & ~hidden)
-        except OSError:
-            pass  # cosmetic: the file is there, just hidden in Finder
+    """Give the finished `.part` file its real name, visible in Finder."""
+    atomic_replace(part, out)
 
 
-def _encode(cmd, seconds: float, on_progress) -> bool:
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def _encode(cmd, seconds: float, on_progress) -> tuple[bool, str]:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    err_thread, err_chunks = drain_pipe_async(proc.stderr)
     cur_speed = None
     cur_bitrate = None
     try:
+        assert proc.stdout is not None
         for line in proc.stdout:
             if line.startswith("speed="):
                 cur_speed = valid_live_speed(line.split("=", 1)[1])
@@ -151,9 +140,12 @@ def _encode(cmd, seconds: float, on_progress) -> bool:
                 except ValueError:
                     continue
                 on_progress(min(99, int(done * 100 / seconds)), cur_speed, cur_bitrate)
-        return proc.wait() == 0
+        rc = proc.wait()
+        stderr_tail = finish_pipe_drain(err_thread, err_chunks).strip()[-300:]
+        return rc == 0, stderr_tail
     except KeyboardInterrupt:
         stop_encoder(proc)
+        finish_pipe_drain(err_thread, err_chunks)
         raise
 
 
@@ -173,16 +165,22 @@ def fit_file(src: Path, max_mb: float, profile: dict, request: EditRequest,
     seconds = end - start
     max_bytes = max_mb * 1e6
     size_before = src.stat().st_size
-    if size_before <= max_bytes and not (ss or to):
-        result.update(status="skipped", reason=f"schon unter {max_mb:g} MB")
-        return result
 
     if is_hdr_or_10bit(info):
         profile = apply_hdr_adjustments(profile, info) or profile
     streams = probe_stream_inventory(src)
     edits = settle_edits(request, info, src, profile, start, seconds)
+    if size_before <= max_bytes and not (ss or to or edits.crop or edits.fps or edits.mute):
+        result.update(status="skipped", reason=f"schon unter {max_mb:g} MB",
+                      duration=round(time.time() - started, 1))
+        return result
     audio = 0 if edits.mute else sum(1 for s in streams if s.get("codec_type") == "audio")
-    p = plan(max_bytes, seconds, info, audio)
+    track_kbps = audio_bitrate_kbps(streams)
+    dims = crop_dimensions(edits.crop)
+    plan_info = {**info, "width": dims[0], "height": dims[1]} if dims else info
+    p = (plan(max_bytes, seconds, plan_info, audio)
+         if track_kbps == AUDIO_KBPS
+         else plan(max_bytes, seconds, plan_info, audio, audio_kbps=track_kbps))
     if "error" in p:
         result["reason"] = p["error"]
         return result
@@ -191,31 +189,44 @@ def fit_file(src: Path, max_mb: float, profile: dict, request: EditRequest,
 
     out = output_path_for(src, max_mb, output_dir=output_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
-    part = out.with_name(f".{out.stem}.part.mp4")  # ffmpeg picks the muxer by extension
+    part = out.with_name(f".{out.stem}.{os.getpid()}.part.mp4")  # ffmpeg picks the muxer by extension
     kbps = p["video_kbps"]
     try:
         for attempt in range(1, MAX_TRIES + 1):
             detail_text = f"Versuch {attempt}/{MAX_TRIES} · {kbps} kbit/s · {p['short_side']}p"
+            detail_args = {
+                "attempt": attempt,
+                "max_tries": MAX_TRIES,
+                "kbps": int(kbps),
+                "height": int(p["short_side"]),
+            }
             cmd = build_ffmpeg_command(
                 src, part, profile, 0, audio_mode=audio_mode, ss=ss, to=to,
                 target_bitrate_kbps=kbps, maxrate_kbps=kbps * 1.5, bufsize_kbps=kbps * 2,
                 color_args=profile.get("color_args"), scale_height=p["scale_height"],
                 streams=streams, edits=edits)
             emit("progress", worker=1, file=str(src), phase="encode",
-                 **{"pass": attempt}, percent=0, detail=detail_text)
+                 **{"pass": attempt}, percent=0, expected_passes=1, detail=detail_text,
+                 detail_code="fit_attempt", detail_args=detail_args)
+
             def emit_fit_progress(pct: int, speed: Optional[str], bitrate: Optional[str],
-                                  a=attempt, dt=detail_text):
+                                  a=attempt, dt=detail_text, da=detail_args):
                 extra = {}
                 if speed is not None:
                     extra["speed"] = speed
                 if bitrate is not None:
                     extra["bitrate"] = bitrate
                 emit("progress", worker=1, file=str(src), phase="encode",
-                     **{"pass": a}, percent=pct, detail=dt, **extra)
+                     **{"pass": a}, percent=pct, expected_passes=1, detail=dt,
+                     detail_code="fit_attempt", detail_args=da, **extra)
 
-            ok = _encode(cmd, seconds, emit_fit_progress)
+            encode_res = _encode(cmd, seconds, emit_fit_progress)
+            if isinstance(encode_res, tuple):
+                ok, err_tail = encode_res
+            else:
+                ok, err_tail = bool(encode_res), ""
             if not ok or not part.exists():
-                result["reason"] = "Encoder-Fehler"
+                result["reason"] = f"Encoder-Fehler: {err_tail}" if err_tail else "Encoder-Fehler"
                 return result
             size = part.stat().st_size
             saved_pct = round(100 - size * 100 / size_before, 1) if size_before > 0 else 0.0
@@ -255,6 +266,7 @@ def build_parser():
     p.add_argument("--no-audio", action="store_true")
     p.add_argument("--half-fps", action="store_true")
     p.add_argument("--crop-bars", action="store_true")
+    p.add_argument("--crop", metavar="W:H:X:Y")
     p.add_argument("--ss", metavar="TIME")
     p.add_argument("--to", metavar="TIME")
     p.add_argument("--json-out", metavar="PATH", help="All results, as batch.py writes them")
@@ -277,8 +289,15 @@ def main() -> int:
     if args.events:
         event_stream = sys.stdout
 
+    if args.crop:
+        try:
+            parse_crop(args.crop)
+        except ValueError as exc:
+            build_parser().error(str(exc))
+
     profile = select_profile("auto", args.codec)
-    request = EditRequest(half_fps=args.half_fps, crop_bars=args.crop_bars, mute=args.no_audio)
+    request = EditRequest(half_fps=args.half_fps, crop_bars=args.crop_bars, mute=args.no_audio,
+                          crop=args.crop)
     started = time.time()
     emit("start", total=len(files), workers=1, files=files)
     results = []
@@ -289,7 +308,8 @@ def main() -> int:
                      output_dir=output_dir)
         results.append(r)
         emit("file_done", worker=1, file=str(src), status=r["status"], quality=None, ssim=None,
-             saved_pct=r["saved_pct"], saved_bytes=r.get("saved_bytes"), reason=r["reason"])
+             saved_pct=r["saved_pct"], saved_bytes=r.get("saved_bytes"), reason=r["reason"],
+             output_path=r.get("output_path"), duration=r.get("duration"))
         if r["status"] == "cancelled":
             break
     ok = sum(1 for r in results if r["status"] in ("success", "skipped"))

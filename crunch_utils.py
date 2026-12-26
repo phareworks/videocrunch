@@ -15,6 +15,8 @@ from datetime import datetime
 from datetime import time as dtime
 from pathlib import Path
 
+from savings import CODEC_EFFICIENCY, bitrate_class, resolution_class  # noqa: F401
+
 DEFAULT_HISTORY_PATH = Path.home() / ".videocrunch" / "logs" / "encode_history.jsonl"
 
 
@@ -36,27 +38,8 @@ def resolve_history_path(history_path: Path = DEFAULT_HISTORY_PATH) -> Path:
 # ---------------------------------------------------------------------------
 # Encode history — learn the winning starting Q from past encodes
 # ---------------------------------------------------------------------------
-
-def bitrate_class(kbps: float) -> str:
-    if kbps < 2500:
-        return "low"
-    if kbps < 8000:
-        return "med"
-    if kbps < 20000:
-        return "high"
-    return "ultra"
-
-
-def resolution_class(height: int) -> str:
-    if height <= 576:
-        return "sd"
-    if height <= 800:
-        return "720"
-    if height <= 1200:
-        return "1080"
-    if height <= 1600:
-        return "1440"
-    return "2160"
+# (bitrate_class / resolution_class / CODEC_EFFICIENCY live in savings.py
+#  and are re-exported above as the single source of truth.)
 
 
 def append_encode_history(record: dict, history_path: Path = DEFAULT_HISTORY_PATH) -> None:
@@ -234,6 +217,8 @@ _HDR_CAPABLE = {
     "hevc_videotoolbox": {"profile": "main10", "pix_fmt": "p010le"},
     "hevc_nvenc":        {"profile": "main10", "pix_fmt": "p010le"},
     "libx265":           {"profile": "main10", "pix_fmt": "yuv420p10le"},
+    "av1_nvenc":         {"profile": "main",   "pix_fmt": "p010le"},
+    "libsvtav1":         {"profile": "main",   "pix_fmt": "yuv420p10le"},
 }
 
 
@@ -654,3 +639,51 @@ def finish_pipe_drain(thread, chunks, *, is_bytes: bool = False):
     if thread is not None:
         thread.join(timeout=5.0)
     return b"".join(chunks) if is_bytes else "".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Shared media / CLI helpers
+# ---------------------------------------------------------------------------
+
+def extract_stream_rotation(stream: dict | None) -> int:
+    """Extract display rotation degrees from stream side_data_list or tags.rotate."""
+    if not stream:
+        return 0
+    for sd in stream.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                return int(float(sd["rotation"]))
+            except (TypeError, ValueError):
+                pass
+    rot_tag = (stream.get("tags") or {}).get("rotate")
+    if rot_tag is not None:
+        try:
+            return int(float(rot_tag))
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def emit_event(stream, event: str, *, version: int | None = 1, **fields) -> None:
+    """Write one JSONL progress event to `stream` when active."""
+    if stream is None:
+        return
+    payload = {"event": event, **fields}
+    if version is not None:
+        payload = {"v": version, **payload}
+    stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    stream.flush()
+
+
+def output_path_for(src: Path, suffix: str = "", ext: str = ".mp4",
+                    output_dir: Path | None = None) -> Path:
+    """Return `<stem><suffix><ext>` next to `src` (or in `output_dir`), incrementing if taken."""
+    dest_dir = Path(output_dir).expanduser() if output_dir else Path(src).parent
+    normalized_ext = ext if ext.startswith(".") else f".{ext}"
+    base = f"{Path(src).stem}{suffix}"
+    candidate = dest_dir / f"{base}{normalized_ext}"
+    n = 2
+    while candidate.exists():
+        candidate = dest_dir / f"{base} {n}{normalized_ext}"
+        n += 1
+    return candidate

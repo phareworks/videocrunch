@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -15,7 +16,17 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from crunch_utils import is_hdr_or_10bit, valid_live_bitrate, valid_live_speed
+from crunch_utils import (
+    drain_pipe_async,
+    emit_event,
+    finish_pipe_drain,
+    is_hdr_or_10bit,
+    valid_live_bitrate,
+    valid_live_speed,
+)
+from crunch_utils import (
+    output_path_for as _shared_output_path_for,
+)
 from fit import publish
 from videocrunch import abort_on_sigterm, get_video_info, stop_encoder
 
@@ -24,10 +35,7 @@ event_stream = None
 
 def emit(event: str, **fields) -> None:
     """One machine-readable line, in batch.py's --events format."""
-    if event_stream is None:
-        return
-    event_stream.write(json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n")
-    event_stream.flush()
+    emit_event(event_stream, event, **fields)
 
 
 def check_concat_compatibility(infos: list[dict]) -> tuple[bool, Optional[str]]:
@@ -56,25 +64,22 @@ def format_concat_list(paths: list[Path]) -> str:
     """Build an FFmpeg concat-demuxer input list with properly escaped paths."""
     lines = []
     for p in paths:
-        escaped = str(p.resolve()).replace("'", "'\\''")
+        raw = str(p.resolve())
+        if "\n" in raw or "\r" in raw:
+            raise ValueError(f"Dateipfad enthält ungültigen Zeilenumbruch: {raw!r}")
+        escaped = raw.replace("'", "'\\''")
         lines.append(f"file '{escaped}'\n")
     return "".join(lines)
 
 
 def output_path_for(first: Path, output_dir: Optional[Path] = None) -> Path:
     """`<stem>_merged.mp4` next to the first clip (or in output_dir), incrementing if taken."""
-    dest_dir = Path(output_dir).expanduser() if output_dir else first.parent
-    base = f"{first.stem}_merged"
-    candidate = dest_dir / f"{base}.mp4"
-    n = 2
-    while candidate.exists():
-        candidate = dest_dir / f"{base} {n}.mp4"
-        n += 1
-    return candidate
+    return _shared_output_path_for(first, suffix="_merged", ext=".mp4", output_dir=output_dir)
 
 
-def _run_concat(cmd: list[str], total_seconds: float, on_progress) -> bool:
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def _run_concat(cmd: list[str], total_seconds: float, on_progress) -> tuple[bool, str]:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    err_thread, err_chunks = drain_pipe_async(proc.stderr)
     cur_speed = None
     cur_bitrate = None
     try:
@@ -90,9 +95,12 @@ def _run_concat(cmd: list[str], total_seconds: float, on_progress) -> bool:
                 except ValueError:
                     continue
                 on_progress(min(99, int(done * 100 / total_seconds)), cur_speed, cur_bitrate)
-        return proc.wait() == 0
+        rc = proc.wait()
+        stderr_tail = finish_pipe_drain(err_thread, err_chunks).strip()[-300:]
+        return rc == 0, stderr_tail
     except KeyboardInterrupt:
         stop_encoder(proc)
+        finish_pipe_drain(err_thread, err_chunks)
         raise
 
 
@@ -132,7 +140,7 @@ def concat_files(paths: list[Path], output_dir: Optional[Path] = None) -> dict:
     out = output_path_for(first, output_dir=output_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
     result["filename"] = out.name
-    part = out.with_name(f".{out.stem}.part.mp4")
+    part = out.with_name(f".{out.stem}.{os.getpid()}.part.mp4")
 
     list_file = None
     try:
@@ -167,11 +175,13 @@ def concat_files(paths: list[Path], output_dir: Optional[Path] = None) -> dict:
                 extra["bitrate"] = bitrate
             emit("progress", worker=1, file=str(first), phase="encode",
                  **{"pass": 1}, percent=pct,
-                 detail=f"Verbinde {len(paths)} Clips verlustfrei …", **extra)
+                 detail=f"Verbinde {len(paths)} Clips verlustfrei …",
+                 detail_code="concat_copy", detail_args={"count": len(paths)}, **extra)
 
-        ok = _run_concat(cmd, total_duration, emit_progress)
+        ok, err_tail = _run_concat(cmd, total_duration, emit_progress)
         if not ok or not part.exists():
-            result["reason"] = "Concat fehlgeschlagen (Streams eventuell nicht kompatibel)"
+            base = "Concat fehlgeschlagen (Streams eventuell nicht kompatibel)"
+            result["reason"] = f"{base}: {err_tail}" if err_tail else base
             return result
 
         publish(part, out)
@@ -226,7 +236,8 @@ def main() -> int:
     res = concat_files(paths, output_dir=output_dir)
     emit("file_done", worker=1, file=str(paths[0]), status=res["status"],
          quality=None, ssim=None, saved_pct=res["saved_pct"],
-         saved_bytes=res.get("saved_bytes"), reason=res["reason"])
+         saved_bytes=res.get("saved_bytes"), reason=res["reason"],
+         output_path=res.get("output_path"), duration=res.get("duration"))
 
     ok = 1 if res["status"] == "success" else 0
     if args.json_out:

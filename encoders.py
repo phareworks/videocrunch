@@ -1,10 +1,25 @@
+import glob
 import logging
 import os
+import re
 import subprocess
 import sys
 from typing import Callable, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_ENCODER_LINE_RE = re.compile(r"^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+(\S+)\s+")
+
+
+def parse_encoder_names(encoders_stdout: str) -> set[str]:
+    """Token-parse `ffmpeg -encoders` output into exact encoder names."""
+    names: set[str] = set()
+    for line in encoders_stdout.splitlines():
+        m = _ENCODER_LINE_RE.match(line)
+        if m:
+            names.add(m.group(1))
+    return names
+
 
 def get_available_ffmpeg_encoders() -> str:
     """Run ffmpeg -encoders and return stdout."""
@@ -17,6 +32,15 @@ def get_available_ffmpeg_encoders() -> str:
     except Exception as e:
         logger.debug("Failed to get ffmpeg encoders: %s", e)
         return ""
+
+
+def _candidate_vaapi_devices() -> list[str]:
+    """Return available Linux DRM render/card nodes in preference order."""
+    renders = sorted(glob.glob("/dev/dri/renderD*"))
+    cards = sorted(glob.glob("/dev/dri/card*"))
+    devices = renders + cards
+    return devices if devices else ["/dev/dri/renderD128", "/dev/dri/card0"]
+
 
 def test_ffmpeg_encoder(codec: str, extra_args: Optional[List[str]] = None) -> bool:
     """Test if an encoder actually works by performing a tiny lavfi encode."""
@@ -33,17 +57,18 @@ def test_ffmpeg_encoder(codec: str, extra_args: Optional[List[str]] = None) -> b
     except Exception:
         return False
 
-def get_vaapi_device(log_fn: Optional[Callable[[str], None]] = None) -> Optional[str]:
-    """Detect the best VAAPI device, testing common paths."""
+
+def get_vaapi_device(log_fn: Optional[Callable[[str], None]] = None,
+                     codec: str = "h264_vaapi") -> Optional[str]:
+    """Detect the best VAAPI device, probing available DRM nodes."""
     if log_fn is None:
         log_fn = logger.info
-    devices = ["/dev/dri/renderD128", "/dev/dri/card0"]
-    for dev in devices:
+    for dev in _candidate_vaapi_devices():
         if not os.path.exists(dev):
             continue
 
         log_fn(f"🕵️ Testing VAAPI on {dev}...")
-        if test_ffmpeg_encoder("h264_vaapi", ["-vaapi_device", dev, "-vf", "format=nv12,hwupload"]):
+        if test_ffmpeg_encoder(codec, ["-vaapi_device", dev, "-vf", "format=nv12,hwupload"]):
             log_fn(f"✅ VAAPI Working on {dev}")
             return dev
         else:
@@ -51,6 +76,7 @@ def get_vaapi_device(log_fn: Optional[Callable[[str], None]] = None) -> Optional
 
     log_fn("⚠️ VAAPI failed on all devices.")
     return None
+
 
 def detect_h264_encoder(log_fn=None) -> tuple:
     """
@@ -60,7 +86,7 @@ def detect_h264_encoder(log_fn=None) -> tuple:
     if log_fn is None:
         log_fn = logger.info
 
-    encoders = get_available_ffmpeg_encoders()
+    encoders = parse_encoder_names(get_available_ffmpeg_encoders())
 
     # NVIDIA
     if "h264_nvenc" in encoders and test_ffmpeg_encoder("h264_nvenc", ["-preset", "p1", "-tune", "ll"]):
@@ -85,7 +111,10 @@ def detect_h264_encoder(log_fn=None) -> tuple:
     log_fn("⚠️ Falling back to software encoding (libx264)")
     return ("libx264", ["-preset", "ultrafast", "-crf", "28"])
 
+
 _cached_h264_encoder = None
+
+
 def get_best_h264_encoder(log_fn=None) -> tuple:
     global _cached_h264_encoder
     if log_fn is None:
@@ -99,6 +128,7 @@ def get_best_h264_encoder(log_fn=None) -> tuple:
             log_fn(f"📦 Using software encoder: {encoder_name}")
     return _cached_h264_encoder
 
+
 def detect_hevc_optimizer_encoder() -> str:
     """
     Detect the best HEVC hardware encoder profile key for the standalone video optimizer.
@@ -107,16 +137,16 @@ def detect_hevc_optimizer_encoder() -> str:
     if sys.platform == 'darwin':
         return 'videotoolbox'
 
-    encoders_stdout = get_available_ffmpeg_encoders()
+    encoders = parse_encoder_names(get_available_ffmpeg_encoders())
 
-    if 'hevc_nvenc' in encoders_stdout:
+    if 'hevc_nvenc' in encoders and test_ffmpeg_encoder('hevc_nvenc', ['-preset', 'p1']):
         return 'nvenc'
-    if 'hevc_qsv' in encoders_stdout:
+    if 'hevc_qsv' in encoders and test_ffmpeg_encoder('hevc_qsv', ['-preset', 'veryfast']):
         return 'qsv'
-    if 'hevc_vaapi' in encoders_stdout:
-        if os.path.exists("/dev/dri/renderD128") or os.path.exists("/dev/dri/card0"):
+    if 'hevc_vaapi' in encoders:
+        if get_vaapi_device(log_fn=lambda _msg: None, codec='hevc_vaapi'):
             return 'vaapi'
-    if 'hevc_videotoolbox' in encoders_stdout:
+    if 'hevc_videotoolbox' in encoders and test_ffmpeg_encoder('hevc_videotoolbox'):
         return 'videotoolbox'
 
     return 'libx265'
