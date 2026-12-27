@@ -19,7 +19,7 @@ Developer claims no ownership over FFmpeg or any third-party open-source compone
 - Mirrored source tarballs (GitHub Releases): https://github.com/phareworks/videocrunch/releases
 - FFmpeg 8.1: https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz
 - SVT-AV1 v3.0.2: https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v3.0.2/SVT-AV1-v3.0.2.tar.bz2
-- dav1d 1.5.1: https://code.videolan.org/videolan/dav1d/-/archive/1.5.1/dav1d-1.5.1.tar.bz2
+- dav1d 1.6.0: https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2
 
 In the event of any conflict between the terms of this Agreement and the applicable open-source license of a bundled component, the applicable open-source license shall prevail with respect to that component.
 

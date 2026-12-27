@@ -7,7 +7,7 @@ VENDOR_DIR="$REPO_ROOT/macos/Vendor"
 PREFIX="$VENDOR_DIR/ffmpeg-lgpl"
 WORKDIR="$VENDOR_DIR/.work-ffmpeg"
 
-DAV1D_VER="1.5.1"
+DAV1D_VER="1.6.0"
 SVT_AV1_VER="3.0.2"
 FFMPEG_VER="8.1"
 
@@ -175,6 +175,12 @@ fi
 
 # Ensure @rpath IDs exist before FFmpeg links against dav1d / SVT-AV1
 rewrite_dylibs_and_bins
+# Recreate temporary unversioned linker symlinks so pkg-config (-ldav1d / -lSvtAv1Enc)
+# resolves during FFmpeg configure/link; the final rewrite pass below removes them.
+for lib in "$PREFIX/lib"/libdav1d.*.dylib "$PREFIX/lib"/libSvtAv1Enc.*.dylib; do
+  base="$(basename "$lib")"
+  ln -sf "$base" "$PREFIX/lib/${base%%.*}.dylib"
+done
 
 # 3. FFmpeg (Strictly LGPL v2.1+)
 download "$FFMPEG_URL" "$WORKDIR/ffmpeg.tar.xz"

@@ -126,7 +126,7 @@ read_sh_var() {
 FFMPEG_SCRIPT="$SCRIPT_DIR/build_lgpl_ffmpeg.sh"
 PYTHON_SCRIPT="$SCRIPT_DIR/prepare_mas_runtime.sh"
 
-DAV1D_VER="$(read_sh_var "$FFMPEG_SCRIPT" DAV1D_VER "1.5.1")"
+DAV1D_VER="$(read_sh_var "$FFMPEG_SCRIPT" DAV1D_VER "1.6.0")"
 SVT_AV1_VER="$(read_sh_var "$FFMPEG_SCRIPT" SVT_AV1_VER "3.0.2")"
 FFMPEG_VER="$(read_sh_var "$FFMPEG_SCRIPT" FFMPEG_VER "8.1")"
 DAV1D_URL="$(read_sh_var "$FFMPEG_SCRIPT" DAV1D_URL "https://code.videolan.org/videolan/dav1d/-/archive/${DAV1D_VER}/dav1d-${DAV1D_VER}.tar.bz2")"

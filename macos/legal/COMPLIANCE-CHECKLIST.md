@@ -20,7 +20,7 @@ Diese Checkliste fasst die kurzen manuellen Schritte vor dem Upload in App Store
 Lade beim Erstellen des passenden GitHub-Releases unter `https://github.com/phareworks/videocrunch/releases` die drei exakten, unveränderten Upstream-Quellarchive direkt als Release-Assets hoch (damit das Source-Angebot in `NOTICES.txt` auch langfristig ohne 404 abrufbar bleibt):
 - `ffmpeg-8.1.tar.xz` (`https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz`)
 - `SVT-AV1-v3.0.2.tar.bz2` (`https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v3.0.2/SVT-AV1-v3.0.2.tar.bz2`)
-- `dav1d-1.5.1.tar.bz2` (`https://code.videolan.org/videolan/dav1d/-/archive/1.5.1/dav1d-1.5.1.tar.bz2`)
+- `dav1d-1.6.0.tar.bz2` (`https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2`)
 
 ## 3. Export-Compliance (Verschlüsselung)
 - Prüfe vor dem Upload in `Info.plist`, dass `ITSAppUsesNonExemptEncryption` auf `false` (`NO`) steht.
