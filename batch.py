@@ -23,7 +23,7 @@ from pathlib import Path
 from crunch_utils import default_log_dir, valid_live_bitrate, valid_live_speed  # noqa: E402
 from encoders import get_best_h264_encoder as get_best_encoder  # noqa: E402
 from encoders import get_optimal_workers  # noqa: E402
-from videocrunch import VERSION, quality_floor  # noqa: E402
+from videocrunch import VERSION, exit_code_for, quality_floor  # noqa: E402
 
 # Logs directory
 LOG_DIR = default_log_dir()
@@ -429,6 +429,22 @@ def write_batch_results(path, results: list) -> bool:
         return False
 
 
+def batch_exit_code(stats: dict, file_results: list) -> int:
+    """The batch's exit code: videocrunch.py's contract over all files.
+
+    A worker that crashed outright counts as failed in `stats` without
+    leaving a result behind, so a failure count the results do not explain
+    can never be reported as a mere decision (or as success).
+    """
+    if not stats.get("failed"):
+        return 0
+    code = exit_code_for(file_results)
+    recorded = sum(1 for r in file_results if r.get("status") == "failed")
+    if code == 0 or recorded < stats["failed"]:
+        return 1
+    return code
+
+
 def merge_worker_result(result: dict, data: dict | None) -> bool:
     """Let the worker's own verdict replace what was scraped off its output.
 
@@ -439,7 +455,7 @@ def merge_worker_result(result: dict, data: dict | None) -> bool:
     if not data:
         return False
     for key in ("status", "quality", "ssim", "saved_pct", "saved_bytes", "reason",
-                "dropped", "dolby_vision", "output_path"):
+                "dropped", "dolby_vision", "output_path", "accept_with"):
         if key in data:
             result[key] = data[key]
     return True
@@ -574,7 +590,7 @@ def run_optimizer(args_tuple):
          saved_pct=result.get("saved_pct"), saved_bytes=result.get("saved_bytes"),
          reason=result.get("reason"), output_path=result.get("output_path"),
          dropped=result.get("dropped"), dolby_vision=result.get("dolby_vision"),
-         duration=result.get("duration"))
+         accept_with=result.get("accept_with"), duration=result.get("duration"))
     return outcome
 
 
@@ -987,7 +1003,7 @@ def main() -> int:
             write_log(start_time, elapsed, encoder, log_file=log_file)
         except OSError:
             pass
-        return 1 if stats["failed"] > 0 else 0
+        return batch_exit_code(stats, file_results)
 
     try:
         write_log(start_time, elapsed, encoder, log_file=log_file)
@@ -1015,7 +1031,7 @@ def main() -> int:
             print()
         except KeyboardInterrupt:
             print(f"\n{G}Closing...{NC}")
-    return 1 if stats["failed"] > 0 else 0
+    return batch_exit_code(stats, file_results)
 
 
 if __name__ == "__main__":

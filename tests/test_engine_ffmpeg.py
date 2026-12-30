@@ -506,6 +506,12 @@ class TestPreview:
         assert isinstance(result["quality"], int)
         assert isinstance(result["meets_target"], bool)
         assert json.loads((out / "preview.json").read_text())["preview"] == result["preview"]
+        # The side-by-side picture: two 320x240 halves of one frame.
+        compare = Path(result["compare"])
+        assert compare == (out / "compare.png").resolve() and compare.exists()
+        from videocrunch import get_video_info
+        info = get_video_info(compare)
+        assert (info["width"], info["height"]) == (640, 240)
         # A preview never touches the source's folder.
         assert sorted(p.name for p in tmp_path.iterdir()) == ["in.mp4", "preview"]
 
@@ -671,3 +677,25 @@ class TestAppleHardwareAudioAndVideoToolbox:
         )
         assert time.monotonic() - t0 < 5.0
         assert score == pytest.approx(0.991234, abs=1e-6)
+
+
+class TestExitCodeContract:
+    """A run under the quality floor ends with 3 and says how to accept it."""
+
+    def test_unreachable_floor_exits_3_with_accept_with(self, tiny_clip, tmp_path):
+        clip = tmp_path / "in.mp4"
+        shutil.copy(tiny_clip, clip)
+        result_file = tmp_path / "result.json"
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "videocrunch.py"), str(clip),
+             "--encoder", "libx265", "--min-size", "0", "--force", "--min-ssim", "1",
+             "--audio-mode", "standard", "--no-presearch", "--json-out", str(result_file)],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+        assert res.returncode == 3, res.stdout[-2000:] + res.stderr[-2000:]
+        (entry,) = json.loads(result_file.read_text())["results"]
+        assert entry["status"] == "failed"
+        accept = entry["accept_with"]
+        assert Path(accept["rejected_path"]).name == "in_rejected.mp4"
+        assert Path(accept["rejected_path"]).exists()
+        assert accept["floor"] == 1.0
+        assert 0 < accept["min_ssim"] <= accept["ssim"] < 1
