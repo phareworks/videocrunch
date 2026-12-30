@@ -173,7 +173,11 @@ the exact flag that would accept it (`rejection_hint()`). The numbers alone
 cannot say whether an encode is usable — fine-grained real footage scores far
 below the floor while looking untouched — and re-running to find out costs as
 much as the original run did. `scan.py` skips `_rejected.mp4` files the same
-way it skips `_opt.mp4`.
+way it skips `_opt.mp4`. The result file carries the same facts as
+`accept_with` (`min_ssim`, `rejected_path`, `quality`, `ssim`, `saved_pct`,
+`floor`), and when every failure of a run is of this kind it exits with `3`
+(`EXIT_NEEDS_DECISION`, `exit_code_for()`) instead of `1`, so a caller can
+ask instead of giving up.
 
 Without fallback tracking, a search that never clears the strict `MIN_QUALITY`
 bar fails outright and the original is kept untouched, 0 bytes saved. With
@@ -509,7 +513,7 @@ usage: videocrunch.py [-h]
 | `--min-size MIN_SIZE` | Skip files smaller than N MB |
 | `--copy-audio` | Copy audio without re-encoding |
 | `--audio-mode {enhanced,moderate,standard}` | Loudness target: moderate (default, -19 LUFS), enhanced (-16 LUFS), standard (no normalization) |
-| `--preview DIR` | Encode only a short hotspot segment into `DIR` (`source.mp4`, `preview.mp4`, `preview.json`) for inspection before a full run |
+| `--preview DIR` | Encode only a short hotspot segment into `DIR` (`source.mp4`, `preview.mp4`, `preview.json`, `compare.png` with source and encode side by side) for inspection before a full run |
 | `--ss` / `--to` | Trim start/end time before encoding |
 | `--video-mode {compress,copy}` | compress (default) or passthrough |
 | `--q N` | Manual starting quality — searches linearly from there instead of binary search |

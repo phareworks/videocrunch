@@ -280,6 +280,12 @@ Fine-grained real footage (sand, water, film grain) routinely scores well
 below the floor while looking untouched, so this is a question only your eyes
 can settle.
 
+Scripts can tell this case apart: `videocrunch.py` and `batch.py` exit with
+`0` (all done or skipped), `1` (a failure with nothing to rescue), `2` (bad
+command line) or `3` (every failure left a `_rejected.mp4` to decide on). The
+`--json-out` result then carries `accept_with` with the `min_ssim` that would
+accept it and the path of the kept file.
+
 Interrupting a run with Ctrl-C asks whether to keep the passes that already
 finished; the next run reuses them instead of encoding them again.
 
@@ -376,7 +382,8 @@ video (its top bitrate hotspot, within the trim) with the current settings —
 same ladder, same quality target as the full run — and opens it in the
 comparison window, so the result can be judged before an hour of encoding.
 On the command line: `videocrunch.py FILE --preview DIR` writes `source.mp4`,
-`preview.mp4` and `preview.json` there and nothing next to the source.
+`preview.mp4`, `preview.json` and `compare.png` (the same frame of source and
+encode side by side) there and nothing next to the source.
 
 With a single video selected, the options page can also make a GIF instead
 (*Video verkleinern | GIF erstellen*): width, frame rate and quality, the

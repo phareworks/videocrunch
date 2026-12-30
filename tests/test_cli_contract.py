@@ -805,3 +805,75 @@ class TestVideoToolboxTuning:
             assert tuned[tuned.index("-realtime") + 1] == "0"
             assert tuned[tuned.index("-prio_speed") + 1] == "0"
             assert tuned[tuned.index("-spatial_aq") + 1] == "1"
+
+
+class TestExitCodes:
+    """0 done, 1 failed, 2 bad call (argparse), 3 a kept closest miss to decide on."""
+
+    ACCEPT = {"min_ssim": 0.95, "rejected_path": "/v/a_rejected.mp4"}
+
+    def test_constants_are_the_documented_numbers(self):
+        assert (videocrunch.EXIT_OK, videocrunch.EXIT_FAILED,
+                videocrunch.EXIT_NEEDS_DECISION) == (0, 1, 3)
+
+    def test_success_and_skips_are_ok(self):
+        assert videocrunch.exit_code_for([]) == 0
+        assert videocrunch.exit_code_for([{"status": "success"}, {"status": "skipped"}]) == 0
+
+    def test_failure_without_rescue_is_1(self):
+        assert videocrunch.exit_code_for([{"status": "failed", "accept_with": None}]) == 1
+
+    def test_only_rescuable_failures_need_a_decision(self):
+        assert videocrunch.exit_code_for(
+            [{"status": "success"}, {"status": "failed", "accept_with": self.ACCEPT}]) == 3
+
+    def test_one_hard_failure_outranks_the_decision(self):
+        assert videocrunch.exit_code_for(
+            [{"status": "failed", "accept_with": self.ACCEPT}, {"status": "failed"}]) == 1
+
+    def test_batch_follows_the_same_contract(self):
+        rescued = [{"status": "failed", "accept_with": self.ACCEPT}]
+        assert batch.batch_exit_code({"failed": 0}, [{"status": "success"}]) == 0
+        assert batch.batch_exit_code({"failed": 1}, rescued) == 3
+        assert batch.batch_exit_code({"failed": 1}, [{"status": "failed"}]) == 1
+
+    def test_batch_crash_without_a_result_is_never_a_decision(self):
+        # A worker that raised is counted failed but left no result behind.
+        rescued = [{"status": "failed", "accept_with": self.ACCEPT}]
+        assert batch.batch_exit_code({"failed": 2}, rescued) == 1
+        assert batch.batch_exit_code({"failed": 1}, []) == 1
+
+    def test_accept_with_reaches_the_batch_report(self):
+        result = {"status": "failed"}
+        batch.merge_worker_result(result, {"status": "failed", "accept_with": self.ACCEPT})
+        assert result["accept_with"] == self.ACCEPT
+
+    def test_each_file_starts_without_a_previous_accept_with(self, tmp_path):
+        videocrunch.last_encode_result["accept_with"] = self.ACCEPT
+        videocrunch.prepare_encode(tmp_path / "missing.mp4", {})
+        assert videocrunch.last_encode_result["accept_with"] is None
+
+
+class TestCompareImageCommand:
+    """compare.png: source left, encode right, one frame, same height."""
+
+    def test_layout_and_order(self, tmp_path):
+        cmd = videocrunch.build_compare_command(Path("/s.mp4"), Path("/e.mp4"),
+                                                tmp_path / "c.png", at=2.5, height=720)
+        inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+        assert inputs == ["/s.mp4", "/e.mp4"]
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        assert "scale=-2:720" in graph and "hstack=inputs=2" in graph
+        assert "drawtext" not in graph  # not in every FFmpeg build
+        assert cmd[cmd.index("-frames:v") + 1] == "1"
+        assert cmd[-1] == str(tmp_path / "c.png")
+
+    def test_height_is_capped_even_and_defaulted(self, tmp_path):
+        def height_of(h):
+            cmd = videocrunch.build_compare_command(Path("/s"), Path("/e"), tmp_path / "c.png",
+                                                    at=-1, height=h)
+            assert cmd[cmd.index("-ss") + 1] == "0.000"
+            return cmd[cmd.index("-filter_complex") + 1].split("scale=-2:")[1].split(",")[0]
+        assert height_of(2160) == str(videocrunch.COMPARE_MAX_HEIGHT)
+        assert height_of(481) == "480"
+        assert height_of(None) == str(videocrunch.COMPARE_MAX_HEIGHT)

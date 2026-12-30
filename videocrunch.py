@@ -224,7 +224,31 @@ last_encode_result = {
     'size_mb': None,      # source size (with duration: throughput for estimates)
     'dropped': None,      # notes on source tracks that could not come along
     'dolby_vision': None,  # {"profile", "kept_as"} when the source had Dolby Vision
+    'accept_with': None,  # {"min_ssim", "rejected_path", ...} when a closest miss was kept
 }
+
+# --- EXIT CODES (the contract a caller - human, script or agent - acts on) ---
+EXIT_OK = 0              # every file succeeded or was skipped on purpose
+EXIT_FAILED = 1          # at least one file failed with nothing to rescue
+# argparse uses 2 for a malformed command line.
+EXIT_NEEDS_DECISION = 3  # every failure came in under the quality floor and its closest
+                         # miss is kept: someone has to look at it and decide whether
+                         # to accept it (see `accept_with` in the result).
+
+
+def exit_code_for(results: list) -> int:
+    """The process exit code for a run's per-file results.
+
+    A failure that left a `_rejected` file behind is a question, not a dead
+    end: the run knows the exact flag that would accept it. Only when every
+    failure is of that kind does the run end with EXIT_NEEDS_DECISION.
+    """
+    failed = [r for r in results if r.get('status') == 'failed']
+    if not failed:
+        return EXIT_OK
+    if all(r.get('accept_with') for r in failed):
+        return EXIT_NEEDS_DECISION
+    return EXIT_FAILED
 
 
 
@@ -1179,6 +1203,30 @@ def estimate_optimal_q(input_path, profile, quality_values, bitrate_values,
 # Length of the preview segment: long enough to judge motion, short enough
 # that the preview is ready in seconds.
 PREVIEW_SEGMENT_SEC = 6.0
+# Height of each half of compare.png: enough to see blocking and banding,
+# small enough for an image a person or a multimodal agent can take in at once.
+COMPARE_MAX_HEIGHT = 1080
+
+
+def build_compare_command(source: Path, encoded: Path, out_png: Path, at: float,
+                          height: Optional[int] = None) -> list:
+    """One frame of the source (left) and of its encode (right), side by side.
+
+    Both halves are scaled to the same height, never above the source's own,
+    so a downscaled or cropped encode still lines up and nothing is upscaled
+    into false sharpness. Plain filters only (no drawtext): every FFmpeg build
+    has them, the LGPL sandbox build included.
+    """
+    h = min(int(height), COMPARE_MAX_HEIGHT) if height else COMPARE_MAX_HEIGHT
+    h -= h % 2
+    ts = f"{max(0.0, at):.3f}"
+    graph = (f"[0:v]scale=-2:{h},setsar=1[a];"
+             f"[1:v]scale=-2:{h},setsar=1[b];"
+             f"[a][b]hstack=inputs=2,format=rgb24[v]")
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", ts, "-i", str(source), "-ss", ts, "-i", str(encoded),
+            "-filter_complex", graph, "-map", "[v]", "-frames:v", "1",
+            "-update", "1", str(out_png)]
 
 
 def make_preview(input_path, profile, out_dir, audio_mode='enhanced', ss=None, to=None,
@@ -1235,6 +1283,13 @@ def make_preview(input_path, profile, out_dir, audio_mode='enhanced', ss=None, t
         return None
     seg_info = get_video_info(source) or {}
     seg_duration = max(0.5, (seg_info.get('duration') or PREVIEW_SEGMENT_SEC) - 0.2)
+    compare = out_dir / "compare.png"
+    compare_cmd = build_compare_command(source, preview, compare, at=seg_duration / 2,
+                                        height=seg_info.get('height'))
+    # A picture to look at is a convenience: a failed one must not cost the preview.
+    if subprocess.run(compare_cmd, capture_output=True).returncode != 0 or not compare.exists():
+        compare.unlink(missing_ok=True)
+        compare = None
     ssim = get_multi_ssim(source, preview, [0.0], [0.0], seg_duration,
                           ref_size=probe_ref_size(preview) if plan.scale_height else None,
                           edits=plan.edits, hwaccel=plan.profile.get('hwaccel_input'))
@@ -1248,6 +1303,7 @@ def make_preview(input_path, profile, out_dir, audio_mode='enhanced', ss=None, t
         'crop': plan.edits.crop if plan.edits else None,
         'source': str(source.resolve()),
         'preview': str(preview.resolve()),
+        'compare': str(compare.resolve()) if compare else None,
     }
     (out_dir / "preview.json").write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(f"{G}Preview:{NC} Q={quality} | SSIM {ssim:.4f} | {result['preview']}")
@@ -1465,6 +1521,7 @@ def prepare_encode(input_path, profile, min_size_mb=0, copy_audio=False,
     # directory, where a relative path points at nothing.
     last_encode_result['input_path'] = str(input_path.resolve())
     last_encode_result['output_path'] = None
+    last_encode_result['accept_with'] = None
     # Hard quality floor for this run: the caller's override, else the
     # built-in default (see --min-ssim).
     ssim_min = min_ssim or SSIM_MIN
@@ -2245,6 +2302,14 @@ def process_file(input_path, profile, min_size_mb=0, copy_audio=False, port=None
         if not promote_staging(best_rejected_path, keep_path, expected_out_duration,
                                expected_audio_tracks):
             return None
+        last_encode_result['accept_with'] = {
+            'min_ssim': suggested_floor(_ssim),
+            'rejected_path': str(keep_path.resolve()),
+            'quality': _q,
+            'ssim': round(_ssim, 4),
+            'saved_pct': round(_saved, 1),
+            'floor': ssim_min,
+        }
         return rejection_hint(_q, _ssim, ssim_min, _saved, keep_path)
 
     # Binary search for optimal quality
@@ -2997,6 +3062,7 @@ def main():
         print(f"\n{G}📝 Log:{NC} {log_path}")
 
     # Open folder and play sound (skip GUI folder launch for machine-readable --json-out runs)
+    exit_code = exit_code_for(run_results)
     if files and not args.json_out:
         last_path = files[-1]
         folder = Path(last_path).parent
@@ -3014,6 +3080,8 @@ def main():
         winsound.MessageBeep()
     except Exception:
         pass
+
+    sys.exit(exit_code)
 
 def notify_server(port, file_path):
     """Notify the local server that a file has been optimized."""
